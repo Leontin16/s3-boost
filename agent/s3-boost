@@ -290,9 +290,11 @@ cmd_user_add() {
 		# adu всегда выходит с кодом 0, об успехе говорит только его вывод.
 		# Перезапуск сервера рвёт сессии всем, поэтому при ошибке только сообщаем
 		out=$(api adu "$tmp")
-		printf '%s' "$out" | grep -q "Added 1 user" ||
-			say "не удалось добавить на лету: $out
-пользователь заработает после перезапуска: systemctl restart s3-boost"
+		case "$out" in
+			*"Added 1 user"*) ;;
+			*) say "не удалось добавить на лету: $out
+пользователь заработает после перезапуска: systemctl restart s3-boost" ;;
+		esac
 		rm -f "$tmp"
 	else
 		say "сервер не запущен: пользователь появится при запуске"
@@ -306,7 +308,7 @@ cmd_user_del() {
 	line=$(user_line "$name")
 	[ -n "$line" ] || die "нет пользователя $name"
 	awk -F'\t' -v n="$name" '$1 != n' "$USERS" >"$USERS.tmp" && mv "$USERS.tmp" "$USERS"
-	if running && ! { out=$(api rmu -tag="$TAG" "$name") && printf '%s' "$out" | grep -q "Removed 1 user"; }; then
+	if running && ! { out=$(api rmu -tag="$TAG" "$name") && [[ $out == *"Removed 1 user"* ]]; }; then
 		say "не удалось удалить на лету: $out
 доступ закроется после перезапуска: systemctl restart s3-boost"
 	fi
@@ -349,7 +351,10 @@ cmd_status() {
 	echo "service=$(systemctl is-active s3-boost 2>/dev/null || echo unknown)"
 	echo "users=$(user_count)"
 	echo "folder=$XDRIVE_FOLDER"
-	echo "xray=$("$XRAY" version 2>/dev/null | grep -o '[^ ]*s3boost[^ ]*' | head -1)"
+	local ver
+	ver=$("$XRAY" version 2>/dev/null) || true
+	ver=${ver%%$'\n'*}
+	echo "xray=$(printf '%s\n' "$ver" | grep -o '[^ ]*s3boost[^ ]*')"
 	pid=$(systemctl show -p MainPID --value s3-boost 2>/dev/null)
 	if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/status" ]; then
 		echo "memory=$(awk '/^VmRSS/ { printf "%d MB", $2 / 1024 }' "/proc/$pid/status")"

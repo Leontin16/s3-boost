@@ -80,14 +80,14 @@ fetch() {
 			url="https://github.com/$REPO/releases/download/$RELEASE/$name"
 		fi
 		curl -fsSL -o "$out" "$url" ||
-			die "не удалось скачать $url (для приватного репозитория задайте GITHUB_TOKEN)"
+			die "не удалось скачать $url (если релиз только что вышел, его сборки ещё могут собираться: повторите через 15 минут)"
 	fi
 }
 
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 install_files() {
-	local tmp a name want got
+	local tmp a name want got ver
 	tmp=$(mktemp -d)
 	a=$(arch)
 	name="xray-$XRAY_VERSION-s3boost-linux-$a"
@@ -105,7 +105,9 @@ install_files() {
 		say "Контрольная сумма совпала"
 	fi
 	chmod 755 "$tmp/xray"
-	"$tmp/xray" version 2>&1 | grep -q s3boost || die "это не сборка s3-boost: $("$tmp/xray" version 2>&1 | head -1)"
+	# вывод сначала целиком в переменную: grep -q в конвейере под pipefail обрывает xray (SIGPIPE)
+	ver=$("$tmp/xray" version 2>&1) || die "сборка не запускается: ${ver%%$'\n'*}"
+	case "$ver" in *s3boost*) ;; *) die "это не сборка s3-boost: ${ver%%$'\n'*}" ;; esac
 
 	if [ -r "$HERE/../agent/s3-boost" ]; then
 		cp "$HERE/../agent/s3-boost" "$tmp/s3-boost"
@@ -118,7 +120,8 @@ install_files() {
 	install -m 755 "$tmp/xray" "$PREFIX/xray.new" && mv -f "$PREFIX/xray.new" "$PREFIX/xray"
 	install -m 755 "$tmp/s3-boost" "$BIN"
 	rm -rf "$tmp"
-	say "Установлено: $("$PREFIX/xray" version | head -1)"
+	ver=$("$PREFIX/xray" version 2>&1) || true
+	say "Установлено: ${ver%%$'\n'*}"
 }
 
 quote() { local s=${2//\'/\'\\\'\'}; printf "%s='%s'\n" "$1" "$s"; }
