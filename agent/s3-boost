@@ -266,6 +266,8 @@ show_user() {
 		say "  подписка: $url"
 		if command -v qrencode >/dev/null; then
 			qrencode -t ansiutf8 -m 1 "$url"
+		else
+			say "  QR-кода нет: поставьте qrencode (apt-get update && apt-get install -y qrencode) и выполните s3-boost user show $name"
 		fi
 	else
 		say "  подписки нет: импортируйте файл конфига в клиент"

@@ -272,11 +272,20 @@ bucket_failed() {
 
 install_qrencode() {
 	command -v qrencode >/dev/null && return
+	say "Ставлю qrencode, чтобы показывать QR-код подписки"
 	if command -v apt-get >/dev/null; then
-		say "Ставлю qrencode, чтобы показывать QR-код подписки"
-		DEBIAN_FRONTEND=noninteractive apt-get install -y -qq qrencode >/dev/null 2>&1 ||
-			warn "qrencode не поставился, QR-кода не будет (ссылка будет)"
+		# на свежем VPS нет списка пакетов, а при загрузке его часто держит unattended-upgrades
+		local apt=(apt-get -y -qq -o DPkg::Lock::Timeout=120)
+		export DEBIAN_FRONTEND=noninteractive
+		"${apt[@]}" install qrencode >/dev/null 2>&1 ||
+			{ "${apt[@]}" update >/dev/null 2>&1 && "${apt[@]}" install qrencode >/dev/null 2>&1; } || true
+	elif command -v dnf >/dev/null; then
+		dnf install -y -q qrencode >/dev/null 2>&1 || true
+	elif command -v yum >/dev/null; then
+		yum install -y -q qrencode >/dev/null 2>&1 || true
 	fi
+	command -v qrencode >/dev/null ||
+		warn "qrencode не поставился, QR-кода не будет (ссылка будет). Поставить вручную: apt-get update && apt-get install -y qrencode"
 }
 
 install_unit() {
