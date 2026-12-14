@@ -1,0 +1,413 @@
+#!/usr/bin/env bash
+# s3-boost: свой обход через XDRIVE и бакет S3 на одном сервере.
+#
+# Сервер запускает Xray со сборкой s3-boost: вход XDRIVE опрашивает бакет, а всё,
+# что пришло через него, уходит в интернет. У каждого пользователя свой uuid.
+# Пользователи добавляются и удаляются на лету, остальным соединения не рвутся.
+#
+#   s3-boost user add ИМЯ    добавить пользователя, выдать подписку и конфиг
+#   s3-boost user del ИМЯ    удалить пользователя (--now: отключить сразу, перезапустив сервер)
+#   s3-boost user list       пользователи и их трафик
+#   s3-boost user show ИМЯ   снова показать подписку, QR и конфиг
+#   s3-boost status          состояние сервера
+#   s3-boost check           проверить бакет: запись, чтение, удаление
+#   s3-boost run             запуск сервера (его вызывает systemd)
+set -uo pipefail
+
+CONF=${S3BOOST_CONF:-/etc/s3-boost/s3-boost.env}
+DIR=$(dirname "$CONF")
+USERS=$DIR/users
+CLIENTS=$DIR/clients
+XRAY=${S3BOOST_XRAY:-/opt/s3-boost/xray}
+RUN_DIR=${S3BOOST_RUN:-/run/s3-boost}
+SOCK=$RUN_DIR/api.sock
+TAG=xdrive-in
+
+die() { printf 's3-boost: %s\n' "$*" >&2; exit 1; }
+say() { printf '%s\n' "$*"; }
+
+load_conf() {
+	[ -r "$CONF" ] || die "нет настроек $CONF, сначала запустите install.sh"
+	# shellcheck disable=SC1090
+	. "$CONF"
+	XDRIVE_SERVICE=${XDRIVE_SERVICE:-s3}
+	XDRIVE_PORT=${XDRIVE_PORT:-10996}
+	XDRIVE_POLL_MS=${XDRIVE_POLL_MS:-50}
+	XDRIVE_MAX_POLL_MS=${XDRIVE_MAX_POLL_MS:-150}
+	XDRIVE_FLUSH_MS=${XDRIVE_FLUSH_MS:-10}
+	# сегмент и число параллельных загрузок сервера: скорость скачивания и память сервера.
+	# У клиента свои, по умолчанию XDRIVE: телефону нужна память поменьше
+	XDRIVE_SEGMENT_BYTES=${XDRIVE_SEGMENT_BYTES:-1048576}
+	XDRIVE_CONCURRENCY=${XDRIVE_CONCURRENCY:-16}
+	# окно патча: сколько сервер держит в бакете непрочитанным, ограничивает скорость
+	XRAY_XDRIVE_WINDOW_BYTES=${XRAY_XDRIVE_WINDOW_BYTES:-33554432}
+	S3_PATH_STYLE=${S3_PATH_STYLE:-true}
+	SUB_PUBLISH=${SUB_PUBLISH:-auto}
+	SUB_PREFIX=${SUB_PREFIX:-s3boost-sub}
+	local v
+	for v in XDRIVE_DECRYPTION XDRIVE_ENCRYPTION XDRIVE_FOLDER; do
+		[ -n "${!v:-}" ] || die "в $CONF не задано $v"
+	done
+	if [ "$XDRIVE_SERVICE" = s3 ]; then
+		for v in S3_ENDPOINT S3_REGION S3_BUCKET S3_ACCESS_KEY S3_SECRET_KEY; do
+			[ -n "${!v:-}" ] || die "в $CONF не задано $v"
+		done
+	fi
+	# настройки патча (XRAY_XDRIVE_*) и лимиты Go доходят до Xray из файла
+	local name
+	for name in $(compgen -v | grep -E '^(XRAY_XDRIVE_|GOMEMLIMIT$|GOGC$)'); do
+		export "${name?}"
+	done
+	touch "$USERS" 2>/dev/null
+}
+
+json_str() {
+	local s=$1
+	s=${s//\\/\\\\}
+	s=${s//\"/\\\"}
+	printf '"%s"' "$s"
+}
+
+endpoint_host() { local h=${S3_ENDPOINT#*://}; printf '%s' "${h%%/*}"; }
+
+storage_json() {
+	if [ "$XDRIVE_SERVICE" = local ]; then
+		printf '"service": "local", "remoteFolder": %s' "$(json_str "$XDRIVE_FOLDER")"
+		return
+	fi
+	printf '"service": "s3", "remoteFolder": %s, "secrets": [%s, %s], "s3": {"endpoint": %s, "region": %s, "bucket": %s, "pathStyle": %s}' \
+		"$(json_str "$XDRIVE_FOLDER")" "$(json_str "$S3_ACCESS_KEY")" "$(json_str "$S3_SECRET_KEY")" \
+		"$(json_str "${S3_ENDPOINT%/}")" "$(json_str "$S3_REGION")" "$(json_str "$S3_BUCKET")" "$S3_PATH_STYLE"
+}
+
+# --- пользователи: строки "имя<TAB>uuid<TAB>токен подписки" ------------------
+
+user_line() { awk -F'\t' -v n="$1" '$1 == n' "$USERS"; }
+user_count() { awk -F'\t' 'NF >= 2 { n++ } END { print n + 0 }' "$USERS" 2>/dev/null; }
+
+clients_json() {
+	awk -F'\t' 'NF >= 2 { printf "%s{\"id\": \"%s\", \"email\": \"%s\"}", sep, $2, $1; sep = ", " }' "$USERS"
+}
+
+valid_name() {
+	case "$1" in
+		'' | *[!A-Za-z0-9_.-]*) die "имя пользователя: латинские буквы, цифры, точка, _ и -" ;;
+	esac
+	[ "${#1}" -le 32 ] || die "имя пользователя длиннее 32 символов"
+}
+
+# --- сервер --------------------------------------------------------------------
+
+server_json() {
+	cat <<EOF
+{
+  "log": {"loglevel": "warning", "access": "none"},
+  "api": {"tag": "api", "services": ["HandlerService", "StatsService"]},
+  "stats": {},
+  "policy": {"levels": {"0": {"statsUserUplink": true, "statsUserDownlink": true}}},
+  "inbounds": [
+    {"tag": "api-in", "listen": $(json_str "$SOCK"), "protocol": "dokodemo-door", "settings": {"address": "127.0.0.1"}},
+    {
+      "tag": "$TAG",
+      "listen": "127.0.0.1",
+      "port": $XDRIVE_PORT,
+      "protocol": "vless",
+      "settings": {"clients": [$(clients_json)], "decryption": $(json_str "$XDRIVE_DECRYPTION")},
+      "streamSettings": {
+        "network": "xdrive",
+        "xdriveSettings": {$(storage_json), "pollIntervalMs": $XDRIVE_POLL_MS, "maxPollIntervalMs": $XDRIVE_MAX_POLL_MS,
+          "flushIntervalMs": $XDRIVE_FLUSH_MS, "segmentBytes": $XDRIVE_SEGMENT_BYTES, "concurrency": $XDRIVE_CONCURRENCY}
+      }
+    }
+  ],
+  "outbounds": [
+    {"tag": "direct", "protocol": "freedom"},
+    {"tag": "block", "protocol": "blackhole"}
+  ],
+  "routing": {"rules": [
+    {"type": "field", "inboundTag": ["api-in"], "outboundTag": "api"}
+  ]}
+}
+EOF
+}
+
+cmd_run() {
+	load_conf
+	[ -x "$XRAY" ] || die "нет сборки Xray: $XRAY"
+	umask 077
+	mkdir -p "$RUN_DIR" && chmod 700 "$RUN_DIR"
+	rm -f "$SOCK"
+	server_json >"$RUN_DIR/server.json"
+	say "s3-boost: пользователей $(user_count), папка $XDRIVE_FOLDER"
+	exec "$XRAY" run -c "$RUN_DIR/server.json"
+}
+
+# флаг --server должен идти до имён файлов и пользователей
+api() { local c=$1; shift; timeout 15 "$XRAY" api "$c" --server="unix:$SOCK" "$@" 2>&1; }
+running() { [ -S "$SOCK" ] && api lsi --isOnlyTags=true >/dev/null; }
+
+# --- клиент --------------------------------------------------------------------
+
+client_address() {
+	if [ "$XDRIVE_SERVICE" = local ]; then
+		echo xdrive.local
+	else
+		local h
+		h=$(endpoint_host)
+		echo "$S3_BUCKET.${h%:*}"
+	fi
+}
+
+# client_json ИМЯ UUID: подписка XRAY_JSON из одного конфига
+client_json() {
+	cat <<EOF
+[{
+  "remarks": $(json_str "XDRIVE · $1"),
+  "log": {"loglevel": "warning"},
+  "dns": {
+    "hosts": {"dns.google": ["8.8.8.8", "8.8.4.4"], "common.dot.dns.yandex.net": ["77.88.8.8", "77.88.8.1"]},
+    "servers": [
+      "https://dns.google/dns-query",
+      {"address": "https://common.dot.dns.yandex.net/dns-query", "domains": ["geosite:category-ru", "regexp:\\\\.ru\$", "regexp:\\\\.su\$", "regexp:\\\\.xn--p1ai\$"]}
+    ],
+    "queryStrategy": "UseIPv4"
+  },
+  "inbounds": [
+    {"tag": "socks", "listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": true},
+     "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}},
+    {"tag": "http", "listen": "127.0.0.1", "port": 10809, "protocol": "http",
+     "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "routeOnly": true}}
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "mux": {"enabled": true, "concurrency": 128},
+      "settings": {"vnext": [{"address": $(json_str "$(client_address)"), "port": 443,
+        "users": [{"id": $(json_str "$2"), "encryption": $(json_str "$XDRIVE_ENCRYPTION")}]}]},
+      "streamSettings": {"network": "xdrive", "xdriveSettings": {$(storage_json)}}
+    },
+    {"tag": "direct", "protocol": "freedom"},
+    {"tag": "block", "protocol": "blackhole"},
+    {"tag": "dns-out", "protocol": "dns"}
+  ],
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {"type": "field", "inboundTag": ["socks", "http"], "port": "53", "network": "udp", "outboundTag": "dns-out"},
+      {"type": "field", "port": "443", "network": "udp", "outboundTag": "block"},
+      {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
+      {"type": "field", "domain": ["geosite:category-ru", "regexp:\\\\.ru\$", "regexp:\\\\.su\$", "regexp:\\\\.xn--p1ai\$"], "outboundTag": "direct"},
+      {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
+    ]
+  }
+}]
+EOF
+}
+
+# --- бакет ---------------------------------------------------------------------
+
+s3_url() {
+	local scheme=${S3_ENDPOINT%%://*} host
+	host=$(endpoint_host)
+	if [ "$S3_PATH_STYLE" = true ]; then
+		printf '%s://%s/%s/%s' "$scheme" "$host" "$S3_BUCKET" "$1"
+	else
+		printf '%s://%s.%s/%s' "$scheme" "$S3_BUCKET" "$host" "$1"
+	fi
+}
+
+# s3_req МЕТОД КЛЮЧ [аргументы curl]: печатает код HTTP, тело ответа в $s3_body
+s3_req() {
+	local method=$1 key=$2
+	shift 2
+	curl -sS -o "$s3_body" -w '%{http_code}' --max-time 20 -X "$method" \
+		--aws-sigv4 "aws:amz:$S3_REGION:s3" -H "x-amz-content-sha256: UNSIGNED-PAYLOAD" \
+		-K <(printf 'user = "%s:%s"\n' "$S3_ACCESS_KEY" "$S3_SECRET_KEY") \
+		"$@" "$(s3_url "$key")"
+}
+
+anon_code() { curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$1"; }
+
+# publish_sub ИМЯ ТОКЕН: подписка как публичный объект бакета; печатает ссылку
+publish_sub() {
+	[ "$XDRIVE_SERVICE" = s3 ] && [ "$SUB_PUBLISH" != false ] || return 1
+	local key="$SUB_PREFIX/$2.json" code
+	s3_body=$(mktemp)
+	code=$(s3_req PUT "$key" -H "x-amz-acl: public-read" -H "Content-Type: application/json" \
+		--data-binary "@$CLIENTS/$1.json")
+	rm -f "$s3_body"
+	[ "$code" = 200 ] || { say "не удалось положить подписку в бакет (код $code)" >&2; return 1; }
+	if [ "$(anon_code "$(s3_url "$key")")" != 200 ]; then
+		say "бакет не отдаёт объекты без ключа, ссылки на подписку не будет" >&2
+		s3_body=$(mktemp)
+		s3_req DELETE "$key" >/dev/null
+		rm -f "$s3_body"
+		return 1
+	fi
+	s3_url "$key"
+}
+
+unpublish_sub() {
+	[ "$XDRIVE_SERVICE" = s3 ] || return 0
+	s3_body=$(mktemp)
+	s3_req DELETE "$SUB_PREFIX/$1.json" >/dev/null
+	rm -f "$s3_body"
+}
+
+# --- команды -------------------------------------------------------------------
+
+show_user() {
+	local name=$1 url=${2:-}
+	say ""
+	say "Пользователь $name"
+	say "  конфиг: $CLIENTS/$name.json"
+	if [ -n "$url" ]; then
+		say "  подписка: $url"
+		if command -v qrencode >/dev/null; then
+			qrencode -t ansiutf8 -m 1 "$url"
+		fi
+	else
+		say "  подписки нет: импортируйте файл конфига в клиент"
+	fi
+}
+
+cmd_user_add() {
+	local name=$1 uuid token tmp out url=""
+	valid_name "$name"
+	[ -z "$(user_line "$name")" ] || die "пользователь $name уже есть"
+	uuid=$("$XRAY" uuid)
+	token=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+	umask 077
+	mkdir -p "$CLIENTS"
+	client_json "$name" "$uuid" >"$CLIENTS/$name.json"
+	printf '%s\t%s\t%s\n' "$name" "$uuid" "$token" >>"$USERS"
+
+	if running; then
+		tmp=$(mktemp)
+		printf '{"inbounds": [{"tag": "%s", "listen": "127.0.0.1", "port": %s, "protocol": "vless", "settings": {"clients": [{"id": "%s", "email": "%s"}], "decryption": %s}}]}\n' \
+			"$TAG" "$XDRIVE_PORT" "$uuid" "$name" "$(json_str "$XDRIVE_DECRYPTION")" >"$tmp"
+		# adu всегда выходит с кодом 0, об успехе говорит только его вывод.
+		# Перезапуск сервера рвёт сессии всем, поэтому при ошибке только сообщаем
+		out=$(api adu "$tmp")
+		printf '%s' "$out" | grep -q "Added 1 user" ||
+			say "не удалось добавить на лету: $out
+пользователь заработает после перезапуска: systemctl restart s3-boost"
+		rm -f "$tmp"
+	else
+		say "сервер не запущен: пользователь появится при запуске"
+	fi
+	url=$(publish_sub "$name" "$token") || url=""
+	show_user "$name" "$url"
+}
+
+cmd_user_del() {
+	local name=$1 now=${2:-} line out
+	line=$(user_line "$name")
+	[ -n "$line" ] || die "нет пользователя $name"
+	awk -F'\t' -v n="$name" '$1 != n' "$USERS" >"$USERS.tmp" && mv "$USERS.tmp" "$USERS"
+	if running && ! { out=$(api rmu -tag="$TAG" "$name") && printf '%s' "$out" | grep -q "Removed 1 user"; }; then
+		say "не удалось удалить на лету: $out
+доступ закроется после перезапуска: systemctl restart s3-boost"
+	fi
+	unpublish_sub "$(printf '%s' "$line" | cut -f3)"
+	rm -f "$CLIENTS/$name.json"
+	say "Пользователь $name удалён"
+	if [ "$now" = --now ]; then
+		say "Перезапускаю сервер: у остальных перерыв до минуты, клиенты переподключатся сами"
+		systemctl restart s3-boost
+	else
+		say "Новые подключения закрыты. Уже открытое соединение живёт до переподключения клиента;"
+		say "отключить сразу: s3-boost user del $name --now (перезапуск сервера)"
+	fi
+}
+
+cmd_user_list() {
+	local stats=""
+	running && stats=$(api statsquery -pattern "user>>>")
+	awk -F'\t' 'NF >= 2 { print $1 }' "$USERS" | while read -r name; do
+		printf '%s\t%s\n' "$name" "$(printf '%s\n' "$stats" | awk -v n="$name" '
+			index($0, "user>>>" n ">>>traffic>>>") { getline v; gsub(/[^0-9]/, "", v); sum += v }
+			END { printf "%.1f МБ с запуска", sum / 1048576 }')"
+	done
+}
+
+cmd_user_show() {
+	local line url
+	line=$(user_line "$1")
+	[ -n "$line" ] || die "нет пользователя $1"
+	url=$(s3_url "$SUB_PREFIX/$(printf '%s' "$line" | cut -f3).json")
+	if [ "$XDRIVE_SERVICE" = s3 ] && [ "$(anon_code "$url")" = 200 ]; then
+		show_user "$1" "$url"
+	else
+		show_user "$1"
+	fi
+}
+
+cmd_status() {
+	local pid
+	echo "service=$(systemctl is-active s3-boost 2>/dev/null || echo unknown)"
+	echo "users=$(user_count)"
+	echo "folder=$XDRIVE_FOLDER"
+	echo "xray=$("$XRAY" version 2>/dev/null | grep -o '[^ ]*s3boost[^ ]*' | head -1)"
+	pid=$(systemctl show -p MainPID --value s3-boost 2>/dev/null)
+	if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/status" ]; then
+		echo "memory=$(awk '/^VmRSS/ { printf "%d MB", $2 / 1024 }' "/proc/$pid/status")"
+	fi
+	running && echo "api=ok" || echo "api=нет ответа"
+}
+
+cmd_check() {
+	if [ "$XDRIVE_SERVICE" = local ]; then
+		mkdir -p "$XDRIVE_FOLDER" && touch "$XDRIVE_FOLDER/.s3boost-check" && rm -f "$XDRIVE_FOLDER/.s3boost-check" &&
+			{ echo "папка $XDRIVE_FOLDER: ok"; return 0; }
+		die "не могу писать в $XDRIVE_FOLDER"
+	fi
+	local key code data ok=1
+	key="$XDRIVE_FOLDER/s3boost-check-$(date +%s)-$$"
+	data="s3-boost $(date -u +%FT%TZ)"
+	s3_body=$(mktemp)
+	code=$(s3_req PUT "$key" --data-binary "$data")
+	echo "запись   $code"
+	[ "$code" = 200 ] || ok=0
+	code=$(s3_req GET "$key")
+	echo "чтение   $code"
+	{ [ "$code" = 200 ] && [ "$(cat "$s3_body")" = "$data" ]; } || ok=0
+	code=$(s3_req DELETE "$key")
+	echo "удаление $code"
+	case "$code" in 200 | 204) ;; *) ok=0 ;; esac
+	if [ "$ok" = 0 ]; then
+		echo "ответ бакета:"
+		head -c 400 "$s3_body"
+		echo
+		rm -f "$s3_body"
+		die "бакет не прошёл проверку ($(s3_url "$XDRIVE_FOLDER/"))"
+	fi
+	rm -f "$s3_body"
+	code=$(anon_code "$(s3_url "")")
+	if [ "$code" = 200 ]; then
+		echo "ВНИМАНИЕ: бакет отдаёт список объектов без ключа. Закройте публичный доступ к бакету:"
+		echo "иначе любой увидит подписки пользователей с ключами."
+	fi
+	echo "бакет $S3_BUCKET на $(endpoint_host): ok"
+}
+
+case "${1:-}" in
+	run) cmd_run ;;
+	user)
+		load_conf
+		case "${2:-}" in
+			add) [ -n "${3:-}" ] || die "s3-boost user add ИМЯ"; cmd_user_add "$3" ;;
+			del) [ -n "${3:-}" ] || die "s3-boost user del ИМЯ [--now]"; cmd_user_del "$3" "${4:-}" ;;
+			list) cmd_user_list ;;
+			show) [ -n "${3:-}" ] || die "s3-boost user show ИМЯ"; cmd_user_show "$3" ;;
+			*) die "s3-boost user add|del|list|show" ;;
+		esac
+		;;
+	status) load_conf; cmd_status ;;
+	check) load_conf; cmd_check ;;
+	*)
+		sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+		exit 2
+		;;
+esac
