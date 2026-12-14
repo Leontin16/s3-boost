@@ -25,8 +25,24 @@ RUN_DIR=${S3BOOST_RUN:-/run/s3-boost}
 SOCK=$RUN_DIR/api.sock
 TAG=xdrive-in
 
-die() { printf 's3-boost: %s\n' "$*" >&2; exit 1; }
-say() { printf '%s\n' "$*"; }
+# Вывод для человека: без цвета и жирного, отступ 2, ширина 60. ✓ готово, ! внимание, ✗ ошибка
+RULE=────────────────────────────────────────────────────────────
+die() { printf '  ✗ Ошибка: %s\n' "$*" >&2; exit 1; }
+say() { printf '  %s\n' "$*"; }
+ok() { printf '  ✓ %s\n' "$*"; }
+warn() { printf '  ! %s\n' "$*" >&2; }
+rule() { printf '  %s\n' "$RULE"; }
+# ширина в символах при любой локали: байты продолжения UTF-8 не считаются
+width() { printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | wc -c; }
+# title ТЕКСТ: «── ТЕКСТ ─────» во всю ширину
+title() {
+	local n d=""
+	n=$((60 - 4 - $(width "$1")))
+	while [ "$n" -gt 0 ]; do d+="─" n=$((n - 1)); done
+	printf '  ── %s %s\n' "$1" "$d"
+}
+# pad ТЕКСТ ШИРИНА: текст, дополненный пробелами до ширины
+pad() { printf '%s%*s' "$1" $(($2 - $(width "$1"))) ''; }
 
 load_conf() {
 	[ -r "$CONF" ] || die "нет настроек $CONF, сначала запустите install.sh"
@@ -140,7 +156,7 @@ cmd_run() {
 	mkdir -p "$RUN_DIR" && chmod 700 "$RUN_DIR"
 	rm -f "$SOCK"
 	server_json >"$RUN_DIR/server.json"
-	say "s3-boost: пользователей $(user_count), папка $XDRIVE_FOLDER"
+	printf 's3-boost: пользователей %s, папка %s\n' "$(user_count)" "$XDRIVE_FOLDER"
 	exec "$XRAY" run -c "$RUN_DIR/server.json"
 }
 
@@ -672,9 +688,9 @@ publish_sub() {
 	code=$(s3_req PUT "$key" -H "x-amz-acl: public-read" -H "Content-Type: application/json" \
 		--data-binary "@$CLIENTS/$1.json")
 	rm -f "$s3_body"
-	[ "$code" = 200 ] || { say "не удалось положить подписку в бакет (код $code)" >&2; return 1; }
+	[ "$code" = 200 ] || { warn "Не удалось положить подписку $1 в бакет (код $code)"; return 1; }
 	if [ "$(anon_code "$(s3_url "$key")")" != 200 ]; then
-		say "бакет не отдаёт объекты без ключа, ссылки на подписку не будет" >&2
+		warn "Бакет не отдаёт файлы без ключа, поэтому ссылки на подписку не будет"
 		s3_body=$(mktemp)
 		s3_req DELETE "$key" >/dev/null
 		rm -f "$s3_body"
@@ -692,21 +708,41 @@ unpublish_sub() {
 
 # --- команды -------------------------------------------------------------------
 
+# карточка пользователя: QR-код, ссылка и что с ними делать
 show_user() {
-	local name=$1 url=${2:-}
-	say ""
-	say "Пользователь $name"
-	say "  конфиг: $CLIENTS/$name.json"
+	local name=$1 url=${2:-} qr=0
+	command -v qrencode >/dev/null && qr=1
+	echo
+	title "Подписка: $name"
+	echo
 	if [ -n "$url" ]; then
-		say "  подписка: $url"
-		if command -v qrencode >/dev/null; then
-			qrencode -t ansiutf8 -m 1 "$url"
-		else
-			say "  QR-кода нет: поставьте qrencode (apt-get update && apt-get install -y qrencode) и выполните s3-boost user show $name"
+		if [ "$qr" = 1 ]; then
+			qrencode -t ansiutf8 -m 1 "$url" | sed 's/^/  /'
+			echo
 		fi
+		say "Ссылка:"
+		say "$url"
+		echo
+		say "Как подключить:"
+		say "  1. Откройте Happ и нажмите «+»."
+		if [ "$qr" = 1 ]; then
+			say "  2. Отсканируйте QR-код или вставьте ссылку."
+		else
+			say "  2. Скопируйте ссылку и вставьте её."
+		fi
+		say "  3. Включите VPN и подождите 10–20 секунд."
+		if [ "$qr" = 0 ]; then
+			echo
+			say "QR-кода нет: apt-get install -y qrencode, затем s3-boost user show $name"
+		fi
+		echo
+		say "Файл конфига: $CLIENTS/$name.json"
 	else
-		say "  подписки нет: импортируйте файл конфига в клиент"
+		say "Ссылки нет: бакет не отдаёт файлы без ключа."
+		say "Импортируйте в Happ файл конфига:"
+		say "$CLIENTS/$name.json"
 	fi
+	rule
 }
 
 # имя без смысла: 8 случайных hex-символов, как у идентификатора
@@ -739,12 +775,14 @@ cmd_user_add() {
 		out=$(api adu "$tmp")
 		case "$out" in
 			*"Added 1 user"*) ;;
-			*) say "не удалось добавить на лету: $out
-пользователь заработает после перезапуска: systemctl restart s3-boost" ;;
+			*)
+				warn "Не удалось добавить пользователя на лету: $out"
+				say "  Он заработает после перезапуска: systemctl restart s3-boost"
+				;;
 		esac
 		rm -f "$tmp"
 	else
-		say "сервер не запущен: пользователь появится при запуске"
+		warn "Сервер не запущен: пользователь заработает после запуска"
 	fi
 	url=$(publish_sub "$name" "$token") || url=""
 	show_user "$name" "$url"
@@ -756,48 +794,82 @@ cmd_user_del() {
 	[ -n "$line" ] || die "нет пользователя $name"
 	awk -F'\t' -v n="$name" '$1 != n' "$USERS" >"$USERS.tmp" && mv "$USERS.tmp" "$USERS"
 	if running && ! { out=$(api rmu -tag="$TAG" "$name") && [[ $out == *"Removed 1 user"* ]]; }; then
-		say "не удалось удалить на лету: $out
-доступ закроется после перезапуска: systemctl restart s3-boost"
+		warn "Не удалось удалить на лету: $out"
+		say "  Доступ закроется после перезапуска: systemctl restart s3-boost"
 	fi
 	unpublish_sub "$(printf '%s' "$line" | cut -f3)"
 	rm -f "$CLIENTS/$name.json"
-	say "Пользователь $name удалён"
+	ok "Пользователь $name удалён, его подписка тоже"
 	if [ "$now" = --now ]; then
-		say "Перезапускаю сервер: у остальных перерыв до минуты, клиенты переподключатся сами"
 		systemctl restart s3-boost
+		ok "Сервер перезапущен: у остальных перерыв до минуты, клиенты переподключатся сами"
 	else
-		say "Новые подключения закрыты. Уже открытое соединение живёт до переподключения клиента;"
-		say "отключить сразу: s3-boost user del $name --now (перезапуск сервера)"
+		say "Новые подключения закрыты. Уже открытое соединение работает,"
+		say "пока клиент не переподключится. Отключить сразу (перезапуск сервера):"
+		say "  s3-boost user del $name --now"
 	fi
 }
 
 cmd_user_list() {
-	local stats=""
-	running && stats=$(api statsquery -pattern "user>>>")
-	awk -F'\t' 'NF >= 2 { print $1 }' "$USERS" | while read -r name; do
-		printf '%s\t%s\n' "$name" "$(printf '%s\n' "$stats" | awk -v n="$name" '
-			index($0, "user>>>" n ">>>traffic>>>") { getline v; gsub(/[^0-9]/, "", v); sum += v }
-			END { printf "%.1f МБ с запуска", sum / 1048576 }')"
+	local stats="" names name w=3 up=1
+	names=$(awk -F'\t' 'NF >= 2 { print $1 }' "$USERS")
+	[ -n "$names" ] || { say "Пользователей нет. Добавить: s3-boost user add"; return 0; }
+	if running; then stats=$(api statsquery -pattern "user>>>"); else up=0; fi
+	for name in $names; do [ "${#name}" -le "$w" ] || w=${#name}; done
+	w=$((w + 4))
+	echo
+	title "Пользователи: $(user_count)"
+	say "$(pad "Имя" "$w")Трафик с запуска сервера"
+	for name in $names; do
+		if [ "$up" = 1 ]; then
+			say "$(pad "$name" "$w")$(printf '%s\n' "$stats" | awk -v n="$name" '
+				index($0, "user>>>" n ">>>traffic>>>") { getline v; gsub(/[^0-9]/, "", v); sum += v }
+				END { if (sum >= 1073741824) printf "%.2f ГБ", sum / 1073741824; else printf "%.1f МБ", sum / 1048576 }')"
+		else
+			say "$(pad "$name" "$w")—"
+		fi
 	done
+	rule
+	[ "$up" = 1 ] || say "Сервер не запущен, трафика нет: s3-boost status"
+	say "Ссылка и QR-код пользователя: s3-boost user show ИМЯ"
 }
 
 # пересобрать конфиги всех пользователей и переложить подписки по тем же ссылкам:
 # после обновления s3-boost или смены бакета и ключей (install.sh вызывает это сам)
 cmd_user_refresh() {
-	local name uuid token url n=0
-	[ -s "$USERS" ] || { say "пользователей нет"; return 0; }
+	local name uuid token n=0 names="" failed=""
+	[ -s "$USERS" ] || { say "Пользователей нет"; return 0; }
 	umask 077
 	mkdir -p "$CLIENTS"
 	# список читается через дескриптор 3: curl и прочие команды в цикле не съедят его со stdin
 	while IFS=$'\t' read -r -u 3 name uuid token; do
 		[ -n "$name" ] && [ -n "$uuid" ] || continue
 		client_json "$name" "$uuid" >"$CLIENTS/$name.json"
-		url=""
-		[ -z "$token" ] || url=$(publish_sub "$name" "$token") || url=""
-		say "  $name: конфиг обновлён${url:+, подписка обновлена}"
+		if [ -n "$token" ] && ! publish_sub "$name" "$token" >/dev/null; then
+			failed+=" $name"
+		fi
+		names+="${names:+, }$name"
 		n=$((n + 1))
 	done 3<"$USERS"
-	say "Обновлено пользователей: $n. Новые настройки придут в Happ при обновлении подписки."
+	if [ "$n" -le 5 ]; then
+		ok "Подписки обновлены: $names"
+	else
+		ok "Подписки обновлены: $n пользователей"
+	fi
+	[ -z "$failed" ] || warn "Не удалось положить в бакет подписки:$failed"
+	say "Ссылки прежние: в Happ достаточно обновить подписку."
+}
+
+cmd_help() {
+	echo
+	title "s3-boost: команды"
+	say "s3-boost user add [ИМЯ]   новый пользователь: ссылка и QR-код"
+	say "s3-boost user show ИМЯ    снова показать ссылку и QR-код"
+	say "s3-boost user list        пользователи и их трафик"
+	say "s3-boost user del ИМЯ     удалить пользователя"
+	say "s3-boost status           состояние сервера"
+	say "s3-boost check            проверить бакет"
+	rule
 }
 
 cmd_user_show() {
@@ -813,54 +885,65 @@ cmd_user_show() {
 }
 
 cmd_status() {
-	local pid
-	echo "service=$(systemctl is-active s3-boost 2>/dev/null || echo unknown)"
-	echo "users=$(user_count)"
-	echo "folder=$XDRIVE_FOLDER"
-	local ver
+	local state ver w b="" pid mem="—"
+	state=$(systemctl is-active s3-boost 2>/dev/null) || true
+	case "$state" in
+		active) running && state="работает" || state="работает, но не отвечает на команды" ;;
+		activating) state="запускается" ;;
+		*) state="остановлен" ;;
+	esac
 	ver=$("$XRAY" version 2>/dev/null) || true
-	ver=${ver%%$'\n'*}
-	echo "xray=$(printf '%s\n' "$ver" | grep -o '[^ ]*s3boost[^ ]*')"
+	for w in ${ver%%$'\n'*}; do
+		case "$w" in *s3boost*) b=$w ;; esac
+	done
 	pid=$(systemctl show -p MainPID --value s3-boost 2>/dev/null)
 	if [ -n "$pid" ] && [ "$pid" != 0 ] && [ -r "/proc/$pid/status" ]; then
-		echo "memory=$(awk '/^VmRSS/ { printf "%d MB", $2 / 1024 }' "/proc/$pid/status")"
+		mem=$(awk '/^VmRSS/ { printf "%d МБ", $2 / 1024 }' "/proc/$pid/status")
 	fi
-	running && echo "api=ok" || echo "api=нет ответа"
+	echo
+	title "s3-boost: состояние"
+	say "$(pad "Сервер" 15)$state"
+	say "$(pad "Пользователи" 15)$(user_count)"
+	if [ "$XDRIVE_SERVICE" = s3 ]; then
+		say "$(pad "Бакет" 15)$S3_BUCKET на $(endpoint_host)"
+	fi
+	say "$(pad "Папка" 15)$XDRIVE_FOLDER"
+	say "$(pad "Сборка" 15)${b:+Xray ${b%%-*}, s3-boost ${b##*-}}"
+	say "$(pad "Память" 15)$mem"
+	rule
+	[ "$state" = "работает" ] || say "Журнал: journalctl -u s3-boost -n 30"
 }
 
 cmd_check() {
 	if [ "$XDRIVE_SERVICE" = local ]; then
 		mkdir -p "$XDRIVE_FOLDER" && touch "$XDRIVE_FOLDER/.s3boost-check" && rm -f "$XDRIVE_FOLDER/.s3boost-check" &&
-			{ echo "папка $XDRIVE_FOLDER: ok"; return 0; }
+			{ ok "Папка $XDRIVE_FOLDER: запись работает"; return 0; }
 		die "не могу писать в $XDRIVE_FOLDER"
 	fi
-	local key code data ok=1
+	local key data put get del good=1
 	key="$XDRIVE_FOLDER/s3boost-check-$(date +%s)-$$"
 	data="s3-boost $(date -u +%FT%TZ)"
 	s3_body=$(mktemp)
-	code=$(s3_req PUT "$key" --data-binary "$data")
-	echo "запись   $code"
-	[ "$code" = 200 ] || ok=0
-	code=$(s3_req GET "$key")
-	echo "чтение   $code"
-	{ [ "$code" = 200 ] && [ "$(cat "$s3_body")" = "$data" ]; } || ok=0
-	code=$(s3_req DELETE "$key")
-	echo "удаление $code"
-	case "$code" in 200 | 204) ;; *) ok=0 ;; esac
-	if [ "$ok" = 0 ]; then
-		echo "ответ бакета:"
-		head -c 400 "$s3_body"
-		echo
+	put=$(s3_req PUT "$key" --data-binary "$data")
+	[ "$put" = 200 ] || good=0
+	get=$(s3_req GET "$key")
+	{ [ "$get" = 200 ] && [ "$(cat "$s3_body")" = "$data" ]; } || good=0
+	del=$(s3_req DELETE "$key")
+	case "$del" in 200 | 204) ;; *) good=0 ;; esac
+	if [ "$good" = 0 ]; then
+		printf '  ✗ Бакет %s на %s не прошёл проверку\n' "$S3_BUCKET" "$(endpoint_host)" >&2
+		say "  ответы: запись $put, чтение $get, удаление $del (нужны 200, 200, 204)" >&2
+		say "  бакет ответил: $(head -c 300 "$s3_body" | tr -s '\r\n\t' ' ')" >&2
+		say "  проверьте адрес бакета, регион и ключи" >&2
 		rm -f "$s3_body"
-		die "бакет не прошёл проверку ($(s3_url "$XDRIVE_FOLDER/"))"
+		exit 1
 	fi
 	rm -f "$s3_body"
-	code=$(anon_code "$(s3_url "")")
-	if [ "$code" = 200 ]; then
-		echo "ВНИМАНИЕ: бакет отдаёт список объектов без ключа. Закройте публичный доступ к бакету:"
-		echo "иначе любой увидит подписки пользователей с ключами."
+	ok "Бакет $S3_BUCKET на $(endpoint_host): запись, чтение и удаление работают"
+	if [ "$(anon_code "$(s3_url "")")" = 200 ]; then
+		warn "Бакет показывает список файлов без ключа: любой увидит подписки с ключами."
+		warn "Закройте публичный доступ к списку в настройках бакета."
 	fi
-	echo "бакет $S3_BUCKET на $(endpoint_host): ok"
 }
 
 case "${1:-}" in
@@ -878,8 +961,9 @@ case "${1:-}" in
 		;;
 	status) load_conf; cmd_status ;;
 	check) load_conf; cmd_check ;;
+	'' | help | -h | --help) cmd_help ;;
 	*)
-		sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
+		cmd_help >&2
 		exit 2
 		;;
 esac

@@ -23,9 +23,20 @@ BIN=/usr/local/bin/s3-boost
 UNIT=/etc/systemd/system/s3-boost.service
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]:-.}")" 2>/dev/null && pwd || echo .)
 
-say() { printf '\033[1m%s\033[0m\n' "$*"; }
-warn() { printf '\033[33m%s\033[0m\n' "$*" >&2; }
-die() { printf '\033[31mОшибка: %s\033[0m\n' "$*" >&2; exit 1; }
+# Вывод как у s3-boost: без цвета и жирного, отступ 2, ширина 60. ✓ готово, ! внимание, ✗ ошибка
+RULE=────────────────────────────────────────────────────────────
+say() { printf '  %s\n' "$*"; }
+ok() { printf '  ✓ %s\n' "$*"; }
+warn() { printf '  ! %s\n' "$*" >&2; }
+die() { printf '  ✗ Ошибка: %s\n' "$*" >&2; exit 1; }
+rule() { printf '  %s\n' "$RULE"; }
+# title ТЕКСТ: «── ТЕКСТ ─────» во всю ширину; символы считаются без байтов продолжения UTF-8
+title() {
+	local n d=""
+	n=$((60 - 4 - $(printf '%s' "$1" | LC_ALL=C tr -d '\200-\277' | wc -c)))
+	while [ "$n" -gt 0 ]; do d+="─" n=$((n - 1)); done
+	printf '  ── %s %s\n' "$1" "$d"
+}
 
 have_tty() { [ -t 0 ] || { [ -r /dev/tty ] && : </dev/tty; } 2>/dev/null; }
 
@@ -36,10 +47,10 @@ ask() {
 		have_tty || { [ -n "$def" ] && value=$def; } || die "нет значения $var и нет терминала, чтобы спросить"
 		if [ -z "$value" ]; then
 			if [ -n "$secret" ]; then
-				read -r -s -p "$prompt: " value </dev/tty
+				read -r -s -p "  $prompt: " value </dev/tty
 				echo
 			else
-				read -r -p "$prompt${def:+ [$def]}: " value </dev/tty
+				read -r -p "  $prompt${def:+ [$def]}: " value </dev/tty
 			fi
 			value=${value:-$def}
 		fi
@@ -87,22 +98,21 @@ fetch() {
 sha256() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
 
 install_files() {
-	local tmp a name want got ver
+	local tmp a name want got ver w b="" from
 	tmp=$(mktemp -d)
 	a=$(arch)
 	name="xray-$XRAY_VERSION-s3boost-linux-$a"
 	if [ -n "${S3BOOST_BINARY:-}" ]; then
 		[ -r "$S3BOOST_BINARY" ] || die "нет файла $S3BOOST_BINARY"
 		cp "$S3BOOST_BINARY" "$tmp/xray"
-		say "Сборка из файла $S3BOOST_BINARY"
+		from="из файла $S3BOOST_BINARY"
 	else
-		say "Скачиваю $name ($REPO, релиз $RELEASE)"
 		fetch "$name" "$tmp/xray"
 		fetch "SHA256SUMS-$XRAY_VERSION" "$tmp/sums"
 		want=$(awk -v n="$name" '$2 == n { print $1 }' "$tmp/sums")
 		got=$(sha256 "$tmp/xray")
 		[ -n "$want" ] && [ "$want" = "$got" ] || die "контрольная сумма $name не совпала"
-		say "Контрольная сумма совпала"
+		from="контрольная сумма совпала"
 	fi
 	chmod 755 "$tmp/xray"
 	# вывод сначала целиком в переменную: grep -q в конвейере под pipefail обрывает xray (SIGPIPE)
@@ -120,8 +130,10 @@ install_files() {
 	install -m 755 "$tmp/xray" "$PREFIX/xray.new" && mv -f "$PREFIX/xray.new" "$PREFIX/xray"
 	install -m 755 "$tmp/s3-boost" "$BIN"
 	rm -rf "$tmp"
-	ver=$("$PREFIX/xray" version 2>&1) || true
-	say "Установлено: ${ver%%$'\n'*}"
+	for w in ${ver%%$'\n'*}; do
+		case "$w" in *s3boost*) b=$w ;; esac
+	done
+	ok "Xray ${b%%-*}, сборка s3-boost ${b##*-}: $from"
 }
 
 quote() { local s=${2//\'/\'\\\'\'}; printf "%s='%s'\n" "$1" "$s"; }
@@ -175,7 +187,6 @@ ask_s3() {
 	S3_REGION=${S3_REGION:-$(guess_region "${S3_ENDPOINT#*://}")}
 	S3_PATH_STYLE=${S3_PATH_STYLE:-true}
 	XDRIVE_FOLDER=${XDRIVE_FOLDER:-$(hostname -s 2>/dev/null || echo xdrive)}
-	say "Бакет $S3_BUCKET на ${S3_ENDPOINT#*://}, регион $S3_REGION, папка $XDRIVE_FOLDER"
 }
 
 # configure 0|1: 0 оставляет готовые настройки, 1 спрашивает бакет заново
@@ -186,7 +197,7 @@ configure() {
 		# shellcheck disable=SC1090
 		. "$CONF"
 		if [ "$reconfigure" = 0 ]; then
-			say "Настройки уже есть в $CONF, оставляю их (заново: --reconfigure)"
+			ok "Настройки на месте: $CONF (ввести заново: --reconfigure)"
 			return 1
 		fi
 		unset S3_ENDPOINT S3_REGION S3_BUCKET S3_ACCESS_KEY S3_SECRET_KEY S3_PATH_STYLE XDRIVE_FOLDER
@@ -196,7 +207,8 @@ configure() {
 		# для проверок без бакета: XDRIVE через папку на диске
 		ask XDRIVE_FOLDER "Папка XDRIVE на диске"
 	else
-		say "Бакет S3 для XDRIVE. Ключи вводятся здесь и остаются только на этом сервере."
+		echo
+		say "Нужен бакет S3: адрес и ключ доступа. Ключи останутся только на этом сервере."
 		ask_s3 1
 	fi
 	write_conf
@@ -236,11 +248,14 @@ write_conf() {
 	} >"$tmp"
 	chmod 600 "$tmp"
 	mv -f "$tmp" "$CONF"
-	say "Настройки записаны в $CONF"
+	if [ "${XDRIVE_SERVICE:-s3}" = local ]; then
+		ok "Настройки сохранены: папка $XDRIVE_FOLDER"
+	else
+		ok "Настройки сохранены: бакет $S3_BUCKET, регион $S3_REGION, папка $XDRIVE_FOLDER"
+	fi
 }
 
 bucket_ok() {
-	say "Проверяю бакет: запись, чтение, удаление"
 	S3BOOST_CONF=$CONF S3BOOST_XRAY=$PREFIX/xray "$BIN" check
 }
 
@@ -253,7 +268,8 @@ check_bucket() {
 			return
 		fi
 		try=$((try + 1))
-		warn "Бакет не прошёл проверку. Введите адрес и ключи ещё раз; регион был $S3_REGION."
+		echo
+		say "Введите адрес и ключи ещё раз (регион был $S3_REGION)."
 		unset S3_URL S3_ENDPOINT S3_BUCKET S3_ACCESS_KEY S3_SECRET_KEY S3_REGION
 		ask_s3 "$try"
 		write_conf
@@ -264,7 +280,7 @@ bucket_failed() {
 	[ "${S3BOOST_SKIP_CHECK:-0}" = 1 ] && { warn "Проверка не прошла, продолжаю (S3BOOST_SKIP_CHECK=1)"; return; }
 	if have_tty; then
 		local yes
-		read -r -p "Бакет не прошёл проверку. Всё равно продолжить? [y/N] " yes </dev/tty
+		read -r -p "  Бакет не прошёл проверку. Всё равно продолжить? [y/N] " yes </dev/tty
 		case "$yes" in y | Y | д | Д) return ;; esac
 	fi
 	die "бакет не прошёл проверку; исправьте настройки: bash install.sh --reconfigure"
@@ -272,7 +288,6 @@ bucket_failed() {
 
 install_qrencode() {
 	command -v qrencode >/dev/null && return
-	say "Ставлю qrencode, чтобы показывать QR-код подписки"
 	if command -v apt-get >/dev/null; then
 		# на свежем VPS нет списка пакетов, а при загрузке его часто держит unattended-upgrades
 		local apt=(apt-get -y -qq -o DPkg::Lock::Timeout=120)
@@ -284,8 +299,12 @@ install_qrencode() {
 	elif command -v yum >/dev/null; then
 		yum install -y -q qrencode >/dev/null 2>&1 || true
 	fi
-	command -v qrencode >/dev/null ||
-		warn "qrencode не поставился, QR-кода не будет (ссылка будет). Поставить вручную: apt-get update && apt-get install -y qrencode"
+	if command -v qrencode >/dev/null; then
+		ok "qrencode установлен: подписка будет с QR-кодом"
+	else
+		warn "qrencode не установился: будет ссылка без QR-кода"
+		say "  Поставить вручную: apt-get update && apt-get install -y qrencode"
+	fi
 }
 
 install_unit() {
@@ -323,7 +342,9 @@ uninstall() {
 	rm -f "$UNIT" "$BIN"
 	rm -rf "$PREFIX"
 	systemctl daemon-reload
-	say "s3-boost удалён. Настройки, ключи и пользователи остались в $CONF_DIR, удалить: rm -rf $CONF_DIR"
+	ok "s3-boost удалён"
+	say "Настройки, ключи и пользователи остались в $CONF_DIR."
+	say "Удалить и их: rm -rf $CONF_DIR"
 }
 
 usage() {
@@ -349,6 +370,12 @@ main() {
 		command -v "$c" >/dev/null || die "нет команды $c"
 	done
 
+	echo
+	if [ -r "$CONF" ] && [ "$reconfigure" = 0 ]; then
+		title "s3-boost: обновление"
+	else
+		title "s3-boost: установка"
+	fi
 	install_files
 	configure "$reconfigure" && fresh=1
 	check_bucket "$fresh"
@@ -358,22 +385,21 @@ main() {
 		[ -S /run/s3-boost/api.sock ] && break
 		sleep 1
 	done
-	systemctl is-active --quiet s3-boost || die "служба s3-boost не запустилась: journalctl -u s3-boost -n 30"
-	say "Сервер запущен"
+	systemctl is-active --quiet s3-boost || die "служба s3-boost не запустилась, журнал: journalctl -u s3-boost -n 30"
+	ok "Сервер запущен"
 
 	if grep -q . "$CONF_DIR/users" 2>/dev/null; then
 		# новая версия или новый бакет: конфиги пользователей пересобираются, ссылки те же
-		say "Обновляю конфиги и подписки пользователей"
 		"$BIN" user refresh
+		"$BIN" help
 	elif [ "$fresh" = 1 ]; then
+		# карточка подписки последней, чтобы QR-код остался на экране
+		"$BIN" help
 		"$BIN" user add ${FIRST_USER:+"$FIRST_USER"}
-		say "Добавьте подписку в Happ: + → по ссылке или по QR-коду. Ещё пользователи: s3-boost user add"
+	else
+		"$BIN" help
 	fi
-	cat <<EOF
-
-Пользователи:  s3-boost user add [ИМЯ] | user del ИМЯ | user list | user show ИМЯ
-Состояние:     s3-boost status        Журнал: journalctl -u s3-boost -f
-EOF
+	echo
 }
 
 # запуск файлом или через curl | bash; при source только объявляет функции
