@@ -184,6 +184,9 @@ client_address() {
 # госуслуги, маркетплейсы, торренты и SSH идут напрямую, остальное через XDRIVE.
 # Отличия для XDRIVE: QUIC (UDP 443) через прокси блокируется, приложения сразу берут TCP;
 # у политики уровня 8 тайм-ауты после полузакрытия длиннее, потому что ответ через бакет идёт 1–2 с.
+# AsIs и routeOnly: true вместо IPIfNonMatch и routeOnly: false: правила по IP смотрят на адрес,
+# который телефон уже знает, а не спрашивают DNS заново. Каждый такой запрос шёл бы через бакет
+# (около секунды на каждый новый домен), и YouTube с десятками адресов googlevideo грузился медленно.
 # DNS: зарубежные DoH через XDRIVE, российские домены через DoH Яндекса напрямую
 client_dns() {
 	cat <<'EOF'
@@ -247,7 +250,7 @@ client_inbounds() {
         "tls",
         "quic"
       ],
-      "routeOnly": false
+      "routeOnly": true
     }
   },
   {
@@ -265,7 +268,7 @@ client_inbounds() {
         "tls",
         "quic"
       ],
-      "routeOnly": false
+      "routeOnly": true
     }
   }
 ]
@@ -295,7 +298,7 @@ client_routing() {
 	cat <<'EOF'
 {
   "domainMatcher": "hybrid",
-  "domainStrategy": "IPIfNonMatch",
+  "domainStrategy": "AsIs",
   "rules": [
     {
       "type": "field",
