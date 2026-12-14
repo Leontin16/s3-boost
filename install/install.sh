@@ -209,7 +209,6 @@ configure() {
 		ask XDRIVE_FOLDER "Папка XDRIVE на диске"
 	else
 		echo
-		say "Нужен бакет S3: адрес и ключ доступа. Ключи останутся только на этом сервере."
 		ask_s3 1
 	fi
 	write_conf
