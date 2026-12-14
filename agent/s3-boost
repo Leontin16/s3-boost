@@ -720,7 +720,7 @@ show_user() {
 	echo
 	if [ -n "$url" ]; then
 		if [ "$qr" = 1 ]; then
-			qrencode -t ansiutf8 -m 1 "$url" | sed 's/^/  /'
+			qrencode -t ansiutf8 -m 2 "$url" | sed 's/^/  /'
 			echo
 		fi
 		say "Ссылка, одна для всех устройств:"
