@@ -1,0 +1,59 @@
+# Builds Xray with the s3-boost patches by build/build.sh.
+# A published release gets the binaries for v26.10.31 and v26.11.9 attached,
+# with SHA256SUMS, and the installer with the s3-boost command (install.sh, s3-boost).
+# A manual run also builds main and keeps everything as workflow artifacts.
+name: build
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ${{ fromJSON(github.event_name == 'release' && '["v26.10.31","v26.11.9"]' || '["v26.10.31","v26.11.9","main"]') }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Test and build ${{ matrix.version }}
+        run: ./build/build.sh "${{ matrix.version }}"
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" dist/* --clobber
+
+      - name: Keep as workflow artifacts
+        if: github.event_name != 'release'
+        uses: actions/upload-artifact@v7
+        with:
+          name: xray-${{ matrix.version }}-s3boost
+          path: dist/
+          retention-days: 14
+
+  scripts:
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check the scripts
+        run: |
+          for f in install/install.sh agent/s3-boost; do bash -n "$f"; done
+          shellcheck -s bash install/install.sh agent/s3-boost
+
+      - name: Attach the installer and the s3-boost command
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" install/install.sh agent/s3-boost --clobber
