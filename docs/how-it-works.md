@@ -32,7 +32,7 @@ XDRIVE — транспорт Xray-core (`"network": "xdrive"`, [PR #7352](https
 | v26.10.31, v26.11.9 | [xdrive-backpressure-v26.10.31-v26.11.9.patch](../patches/xdrive-backpressure-v26.10.31-v26.11.9.patch) |
 | следующий релиз (`main` `ea4ba94`) | [xdrive-probe-main.patch](../patches/xdrive-probe-main.patch) — только чтение по имени |
 
-Готовые бинарники — в Releases, их собирает GitHub Actions ([.github/workflows/build.yml](../.github/workflows/build.yml)). Своя сборка `./build/build.sh v26.11.9` совпадает с релизной байт в байт.
+Готовые бинарники — в Releases. Собирает их GitHub Actions ([.github/workflows/build.yml](../.github/workflows/build.yml)), но только при ручном запуске: когда меняется патч или версия Xray. Релиз, в котором поменялись только скрипты, берёт сборки из предыдущего. Своя сборка `./build/build.sh v26.11.9` совпадает с релизной байт в байт.
 
 ## Замеры
 

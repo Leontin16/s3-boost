@@ -53,5 +53,7 @@ There is no window: clients of that release never delete what they read.
 xdrive tests with -race in `golang:1.27.4` (pinned by digest; `main` is pinned to `ea4ba94`) and builds linux/amd64 and linux/arm64 with
 `-trimpath -ldflags "-s -w -buildid="` into `dist/` with SHA256SUMS. The build string is
 `<version>-<commit>-s3boost-<first 8 hex of the patch sha256>`. The same inputs give the same
-bytes, so a local build matches the release. `.github/workflows/build.yml` runs it on a published
-release (v26.10.31, v26.11.9, attached to the release) and by hand (also main, as artifacts).
+bytes, so a local build matches the release. `.github/workflows/build.yml` runs it by hand only:
+given a release tag it attaches v26.10.31 and v26.11.9 to that release, without one it also builds
+main and keeps everything as artifacts. Releases that change only the scripts reuse the previous
+release's binaries.
