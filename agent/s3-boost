@@ -5,10 +5,12 @@
 # что пришло через него, уходит в интернет. У каждого пользователя свой uuid.
 # Пользователи добавляются и удаляются на лету, остальным соединения не рвутся.
 #
-#   s3-boost user add ИМЯ    добавить пользователя, выдать подписку и конфиг
+#   s3-boost user add [ИМЯ]  добавить пользователя, выдать подписку и конфиг
+#                            (без имени: случайный идентификатор)
 #   s3-boost user del ИМЯ    удалить пользователя (--now: отключить сразу, перезапустив сервер)
 #   s3-boost user list       пользователи и их трафик
 #   s3-boost user show ИМЯ   снова показать подписку, QR и конфиг
+#   s3-boost user refresh    пересобрать конфиги и подписки всех пользователей
 #   s3-boost status          состояние сервера
 #   s3-boost check           проверить бакет: запись, чтение, удаление
 #   s3-boost run             запуск сервера (его вызывает systemd)
@@ -159,25 +161,465 @@ client_address() {
 }
 
 # client_json ИМЯ UUID: подписка XRAY_JSON из одного конфига
+# Клиентский конфиг повторяет умную маршрутизацию обычного VPN: российские сайты, банки,
+# госуслуги, маркетплейсы, торренты и SSH идут напрямую, остальное через XDRIVE.
+# Отличия для XDRIVE: QUIC (UDP 443) через прокси блокируется, приложения сразу берут TCP;
+# у политики уровня 8 тайм-ауты после полузакрытия длиннее, потому что ответ через бакет идёт 1–2 с.
+# DNS: зарубежные DoH через XDRIVE, российские домены через DoH Яндекса напрямую
+client_dns() {
+	cat <<'EOF'
+{
+  "hosts": {
+    "common.dot.dns.yandex.net": [
+      "77.88.8.8",
+      "77.88.8.1"
+    ],
+    "dns.google": [
+      "8.8.8.8",
+      "8.8.4.4"
+    ],
+    "one.one.one.one": [
+      "1.1.1.1",
+      "1.0.0.1"
+    ],
+    "lkfl2.nalog.ru": "213.24.64.175",
+    "lknpd.nalog.ru": "213.24.64.181"
+  },
+  "servers": [
+    "https://one.one.one.one/dns-query",
+    "https://dns.google/dns-query",
+    {
+      "address": "https://common.dot.dns.yandex.net/dns-query",
+      "domains": [
+        "geosite:category-ru",
+        "regexp:\\.ru$",
+        "regexp:\\.su$",
+        "regexp:\\.xn--p1ai$",
+        "regexp:\\.xn--p1acf$",
+        "regexp:\\.xn--p1ag$",
+        "geosite:private"
+      ]
+    }
+  ],
+  "queryStrategy": "UseIPv4",
+  "disableCache": false,
+  "disableFallback": false,
+  "tag": "dns_inbound"
+}
+EOF
+}
+# локальные socks и http, как в Happ
+client_inbounds() {
+	cat <<'EOF'
+[
+  {
+    "tag": "socks",
+    "listen": "127.0.0.1",
+    "port": 10808,
+    "protocol": "socks",
+    "settings": {
+      "auth": "noauth",
+      "udp": true
+    },
+    "sniffing": {
+      "enabled": true,
+      "destOverride": [
+        "http",
+        "tls",
+        "quic"
+      ],
+      "routeOnly": false
+    }
+  },
+  {
+    "tag": "http",
+    "listen": "127.0.0.1",
+    "port": 10809,
+    "protocol": "http",
+    "settings": {
+      "allowTransparent": false
+    },
+    "sniffing": {
+      "enabled": true,
+      "destOverride": [
+        "http",
+        "tls",
+        "quic"
+      ],
+      "routeOnly": false
+    }
+  }
+]
+EOF
+}
+# политика: тайм-ауты с запасом на задержку XDRIVE
+client_policy() {
+	cat <<'EOF'
+{
+  "levels": {
+    "8": {
+      "connIdle": 300,
+      "handshake": 4,
+      "uplinkOnly": 5,
+      "downlinkOnly": 10
+    }
+  },
+  "system": {
+    "statsOutboundDownlink": true,
+    "statsOutboundUplink": true
+  }
+}
+EOF
+}
+# маршрутизация
+client_routing() {
+	cat <<'EOF'
+{
+  "domainMatcher": "hybrid",
+  "domainStrategy": "IPIfNonMatch",
+  "rules": [
+    {
+      "type": "field",
+      "network": "udp",
+      "port": "53",
+      "outboundTag": "dns-out"
+    },
+    {
+      "type": "field",
+      "domain": [
+        "domain:one.one",
+        "domain:dns.google"
+      ],
+      "outboundTag": "proxy"
+    },
+    {
+      "type": "field",
+      "ip": [
+        "1.1.1.1",
+        "1.0.0.1",
+        "8.8.8.8",
+        "8.8.4.4"
+      ],
+      "outboundTag": "proxy"
+    },
+    {
+      "type": "field",
+      "domain": [
+        "domain:yandex.net"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "ip": [
+        "77.88.8.8",
+        "77.88.8.1"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "domain": [
+        "domain:oneme.ru",
+        "domain:max.ru",
+        "full:ifconfig.me",
+        "full:api.ipify.org",
+        "full:checkip.amazonaws.com"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "domain": [
+        "domain:t-bank-app.ru",
+        "domain:*.t-bank-app.ru",
+        "domain:tbank.ru",
+        "domain:*.tbank.ru",
+        "domain:tinkoff.ru",
+        "domain:*.tinkoff.ru",
+        "domain:sberbank.ru",
+        "domain:*.sberbank.ru",
+        "domain:vtb.ru",
+        "domain:*.vtb.ru",
+        "domain:otpbank.ru",
+        "domain:*.otpbank.ru",
+        "domain:alfabank.ru",
+        "domain:*.alfabank.ru"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "ip": [
+        "0.0.0.0/8",
+        "10.0.0.0/8",
+        "100.64.0.0/10",
+        "127.0.0.0/8",
+        "169.254.0.0/16",
+        "172.16.0.0/12",
+        "192.0.0.0/24",
+        "192.0.2.0/24",
+        "192.168.0.0/16",
+        "198.18.0.0/15",
+        "198.51.100.0/24",
+        "203.0.113.0/24",
+        "224.0.0.0/4",
+        "240.0.0.0/4",
+        "::1/128",
+        "fc00::/7",
+        "fe80::/10",
+        "ff00::/8",
+        "87.240.128.0/18",
+        "93.186.224.0/20",
+        "95.163.32.0/19",
+        "185.32.248.0/22"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "domain": [
+        "domain:local",
+        "domain:localhost",
+        "domain:vk.ru",
+        "domain:vkuser.net",
+        "domain:vk-analytics.ru",
+        "domain:vk.com",
+        "domain:userapi.com",
+        "domain:vkuserphoto.ru",
+        "domain:okcdn.ru",
+        "domain:avito.ru",
+        "domain:uxfeedback.ru",
+        "domain:vtb.ru",
+        "domain:gosuslugi.ru",
+        "domain:gov.ru",
+        "domain:nlhfd1.icloud-content.com",
+        "domain:hc-avto.ru",
+        "domain:drive2.ru",
+        "domain:ozonru.me",
+        "domain:voskhod.ru",
+        "domain:avito.st",
+        "domain:yandexadexchange.net",
+        "domain:api.oneme.ru",
+        "domain:sdk-api.apptracer.ru",
+        "domain:tracker-api.vk-analytics.ru",
+        "domain:i.oneme.ru",
+        "domain:ipv4-internet.yandex.net",
+        "domain:iitrust.ru",
+        "domain:2gis.com",
+        "domain:img.hhcdn.ru",
+        "domain:ozon.ru",
+        "domain:ozonusercontent.com",
+        "domain:ozone.ru",
+        "domain:dns-shop.ru",
+        "domain:kinopoisk.ru",
+        "domain:yandex.com",
+        "domain:yandex.ru",
+        "domain:yandex.net",
+        "domain:yandex.st",
+        "domain:vk.me",
+        "domain:mail.ru",
+        "domain:paywb.com",
+        "domain:wb.ru",
+        "domain:wbbasket.ru",
+        "domain:wildberries.ru",
+        "domain:geobasket.ru",
+        "domain:icmp0.ru",
+        "domain:rtbcdn.ru",
+        "domain:rutube.ru",
+        "domain:yastatic.net",
+        "domain:skcrtxr.com",
+        "domain:weborama.fr",
+        "domain:weborama-tech.ru",
+        "domain:hh.ru",
+        "domain:yadro.ru",
+        "domain:vkuseraudio.ru",
+        "domain:2gis.ru",
+        "domain:vkusvill.ru",
+        "domain:5ka.ru",
+        "domain:emex.ru",
+        "domain:megamarket.tech",
+        "domain:lemanapro.ru",
+        "domain:lamoda.ru",
+        "domain:lmcdn.ru",
+        "domain:megamarket.ru",
+        "domain:5ka-cdn.x5static.net",
+        "domain:x5media.ru",
+        "domain:x5.ru",
+        "domain:magnit.ru",
+        "domain:chizhik.club",
+        "domain:vkuseraudio.net",
+        "domain:static-storage.net",
+        "domain:naydex.net",
+        "domain:samokat.ru",
+        "domain:servicepipe.ru",
+        "domain:tochka.com",
+        "domain:gismeteo.ru",
+        "domain:gismeteo.st",
+        "domain:auto.ru",
+        "domain:bmwclub.ru",
+        "domain:cdn-tinkoff.ru",
+        "domain:alfabank.ru",
+        "domain:nspk.ru",
+        "domain:tinkoffinsurance.ru",
+        "domain:detmir.ru",
+        "domain:elpts.ru",
+        "domain:ok.ru",
+        "domain:kdl.ru",
+        "domain:ostrovok.ru",
+        "domain:fastrovok.net",
+        "domain:edna.ru",
+        "domain:aeroflot.ru",
+        "domain:online-express.ru",
+        "domain:r-express.ru",
+        "domain:rzd.ru",
+        "domain:flypobeda.ru",
+        "domain:pushkinmuseum.art",
+        "domain:mxat.ru",
+        "domain:drom.ru",
+        "domain:flavii.ru",
+        "domain:tevas.team",
+        "domain:lecar.ru",
+        "domain:vseinstrumenti.ru",
+        "domain:servicepipe.tech",
+        "domain:krraero.ru",
+        "domain:rostics.ru",
+        "domain:citydrive.ru",
+        "domain:kuper.ru",
+        "domain:farpost.ru",
+        "domain:amediateka.ru",
+        "domain:tutu.ru",
+        "domain:opti-24.ru",
+        "domain:dom.ru",
+        "domain:cdek.ru",
+        "domain:tinkoff.ru",
+        "domain:t-static.ru",
+        "domain:tencent.mm",
+        "domain:dixy.ru",
+        "domain:yandex-net.ru",
+        "domain:xn--80ajghhoc2aj1c8b.xn--p1ai",
+        "domain:serving-sys.ru",
+        "domain:dzen.ru",
+        "domain:imgsmail.ru",
+        "domain:nalog.ru",
+        "domain:sputnik.ru",
+        "domain:mosenergosbyt.ru",
+        "domain:spb.ru",
+        "domain:mos.ru",
+        "domain:mcs-school.ru",
+        "domain:mts.ru",
+        "domain:ivi.ru",
+        "domain:av.ru",
+        "domain:pochta.ru",
+        "domain:leknsk.ru",
+        "domain:avtodor-tr.ru",
+        "domain:avto.ru",
+        "domain:trudvsem.ru",
+        "domain:rambler.ru",
+        "domain:sbrf.ru",
+        "domain:efin.ru",
+        "domain:wheely.mobi",
+        "domain:wheely.app",
+        "domain:rdgw.fiverok.ru",
+        "domain:oneme.ru",
+        "domain:trace-flow.ru",
+        "domain:adriver.ru",
+        "domain:rustore.ru",
+        "domain:dbankcloud.ru",
+        "domain:ya.ru",
+        "domain:max.ru",
+        "domain:bk6bba-resources.ru",
+        "domain:glopro.ru",
+        "domain:rn-card.ru",
+        "domain:licard.com",
+        "domain:mvideo.ru",
+        "domain:photo.auto.ru",
+        "domain:genotek.ru",
+        "domain:click.ru",
+        "domain:gu-st.ru",
+        "domain:sberazs.ru",
+        "domain:webim.ru",
+        "domain:trbcdn.net",
+        "domain:otpbank.ru"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "ip": [
+        "185.73.194.0/24",
+        "185.73.195.0/24"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "protocol": [
+        "bittorrent"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "port": "22",
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "domain": [
+        "avito.st",
+        "geosite:category-ru",
+        "regexp:.*\\.ru$",
+        "regexp:.*\\.xn--p1ai$",
+        "regexp:.*\\.xn--p1acf$",
+        "regexp:.*\\.xn--p1ag$"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "ip": [
+        "geoip:private"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "domain": [
+        "geosite:private"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "ip": [
+        "geoip:ru"
+      ],
+      "outboundTag": "direct"
+    },
+    {
+      "type": "field",
+      "network": "udp",
+      "port": "443",
+      "outboundTag": "block"
+    },
+    {
+      "type": "field",
+      "network": "tcp,udp",
+      "outboundTag": "proxy"
+    }
+  ]
+}
+EOF
+}
+
 client_json() {
 	cat <<EOF
 [{
   "remarks": $(json_str "XDRIVE · $1"),
   "log": {"loglevel": "warning"},
-  "dns": {
-    "hosts": {"dns.google": ["8.8.8.8", "8.8.4.4"], "common.dot.dns.yandex.net": ["77.88.8.8", "77.88.8.1"]},
-    "servers": [
-      "https://dns.google/dns-query",
-      {"address": "https://common.dot.dns.yandex.net/dns-query", "domains": ["geosite:category-ru", "regexp:\\\\.ru\$", "regexp:\\\\.su\$", "regexp:\\\\.xn--p1ai\$"]}
-    ],
-    "queryStrategy": "UseIPv4"
-  },
-  "inbounds": [
-    {"tag": "socks", "listen": "127.0.0.1", "port": 10808, "protocol": "socks", "settings": {"udp": true},
-     "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}},
-    {"tag": "http", "listen": "127.0.0.1", "port": 10809, "protocol": "http",
-     "sniffing": {"enabled": true, "destOverride": ["http", "tls"], "routeOnly": true}}
-  ],
+  "dns": $(client_dns),
+  "inbounds": $(client_inbounds),
   "outbounds": [
     {
       "tag": "proxy",
@@ -187,20 +629,13 @@ client_json() {
         "users": [{"id": $(json_str "$2"), "encryption": $(json_str "$XDRIVE_ENCRYPTION")}]}]},
       "streamSettings": {"network": "xdrive", "xdriveSettings": {$(storage_json)}}
     },
-    {"tag": "direct", "protocol": "freedom"},
+    {"tag": "direct", "protocol": "freedom", "streamSettings": {"sockopt": {"domainStrategy": "UseIPv4"}}},
     {"tag": "block", "protocol": "blackhole"},
     {"tag": "dns-out", "protocol": "dns"}
   ],
-  "routing": {
-    "domainStrategy": "AsIs",
-    "rules": [
-      {"type": "field", "inboundTag": ["socks", "http"], "port": "53", "network": "udp", "outboundTag": "dns-out"},
-      {"type": "field", "port": "443", "network": "udp", "outboundTag": "block"},
-      {"type": "field", "ip": ["geoip:private"], "outboundTag": "direct"},
-      {"type": "field", "domain": ["geosite:category-ru", "regexp:\\\\.ru\$", "regexp:\\\\.su\$", "regexp:\\\\.xn--p1ai\$"], "outboundTag": "direct"},
-      {"type": "field", "network": "tcp,udp", "outboundTag": "proxy"}
-    ]
-  }
+  "policy": $(client_policy),
+  "stats": {},
+  "routing": $(client_routing)
 }]
 EOF
 }
@@ -274,8 +709,18 @@ show_user() {
 	fi
 }
 
+# имя без смысла: 8 случайных hex-символов, как у идентификатора
+random_name() {
+	local n
+	while :; do
+		n=$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')
+		[ -n "$(user_line "$n")" ] || { printf '%s' "$n"; return; }
+	done
+}
+
 cmd_user_add() {
-	local name=$1 uuid token tmp out url=""
+	local name=${1:-} uuid token tmp out url=""
+	[ -n "$name" ] || name=$(random_name)
 	valid_name "$name"
 	[ -z "$(user_line "$name")" ] || die "пользователь $name уже есть"
 	uuid=$("$XRAY" uuid)
@@ -334,6 +779,25 @@ cmd_user_list() {
 			index($0, "user>>>" n ">>>traffic>>>") { getline v; gsub(/[^0-9]/, "", v); sum += v }
 			END { printf "%.1f МБ с запуска", sum / 1048576 }')"
 	done
+}
+
+# пересобрать конфиги всех пользователей и переложить подписки по тем же ссылкам:
+# после обновления s3-boost или смены бакета и ключей (install.sh вызывает это сам)
+cmd_user_refresh() {
+	local name uuid token url n=0
+	[ -s "$USERS" ] || { say "пользователей нет"; return 0; }
+	umask 077
+	mkdir -p "$CLIENTS"
+	# список читается через дескриптор 3: curl и прочие команды в цикле не съедят его со stdin
+	while IFS=$'\t' read -r -u 3 name uuid token; do
+		[ -n "$name" ] && [ -n "$uuid" ] || continue
+		client_json "$name" "$uuid" >"$CLIENTS/$name.json"
+		url=""
+		[ -z "$token" ] || url=$(publish_sub "$name" "$token") || url=""
+		say "  $name: конфиг обновлён${url:+, подписка обновлена}"
+		n=$((n + 1))
+	done 3<"$USERS"
+	say "Обновлено пользователей: $n. Новые настройки придут в Happ при обновлении подписки."
 }
 
 cmd_user_show() {
@@ -404,11 +868,12 @@ case "${1:-}" in
 	user)
 		load_conf
 		case "${2:-}" in
-			add) [ -n "${3:-}" ] || die "s3-boost user add ИМЯ"; cmd_user_add "$3" ;;
+			add) cmd_user_add "${3:-}" ;;
 			del) [ -n "${3:-}" ] || die "s3-boost user del ИМЯ [--now]"; cmd_user_del "$3" "${4:-}" ;;
 			list) cmd_user_list ;;
 			show) [ -n "${3:-}" ] || die "s3-boost user show ИМЯ"; cmd_user_show "$3" ;;
-			*) die "s3-boost user add|del|list|show" ;;
+			refresh) cmd_user_refresh ;;
+			*) die "s3-boost user add|del|list|show|refresh" ;;
 		esac
 		;;
 	status) load_conf; cmd_status ;;

@@ -6,7 +6,7 @@
 
 - **Сервер за рубежом:** любой VPS на Linux, хватит 1 ядра и 1 ГБ памяти.
 - **Бакет в VK Object Storage** и ключ к нему: Access key и Secret key.
-- **Happ** на телефоне.
+- **Happ** с ядром Xray v26.10.31 или новее. Со старым ядром подписка добавится, но трафик не пойдёт: в логе Happ будет `unknown transport protocol: xdrive`.
 
 ## Установка
 
@@ -23,10 +23,13 @@ bash <(curl -fsSL https://github.com/MarselNet86/s3-boost/releases/latest/downlo
 
 В конце он выдаст ссылку и QR-код. В Happ нажмите «+» и вставьте ссылку или отсканируйте QR-код. Всё.
 
+После включения дайте XDRIVE 10–20 секунд: сначала сайты открываются медленно, потом скорость выравнивается.
+
 ## Ещё пользователи
 
 ```bash
-s3-boost user add anna    # ссылка и QR-код для anna
+s3-boost user add         # новый пользователь со случайным идентификатором: ссылка и QR-код
+s3-boost user add anna    # то же с именем anna
 s3-boost user del anna    # удалить
 s3-boost user list        # кто есть
 ```

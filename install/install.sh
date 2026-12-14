@@ -8,7 +8,7 @@
 #
 # Вместо вопросов можно передать переменные окружения: S3_URL (адрес бакета), S3_ACCESS_KEY,
 # S3_SECRET_KEY; при необходимости S3_ENDPOINT, S3_BUCKET, S3_REGION, S3_PATH_STYLE,
-# XDRIVE_FOLDER (по умолчанию имя сервера) и FIRST_USER (по умолчанию me)
+# XDRIVE_FOLDER (по умолчанию имя сервера) и FIRST_USER (по умолчанию случайный идентификатор)
 # Сборка берётся из релиза репозитория (для приватного нужен GITHUB_TOKEN)
 # или из файла: S3BOOST_BINARY=/путь/xray-v26.11.9-s3boost-linux-amd64
 set -euo pipefail
@@ -361,13 +361,17 @@ main() {
 	systemctl is-active --quiet s3-boost || die "служба s3-boost не запустилась: journalctl -u s3-boost -n 30"
 	say "Сервер запущен"
 
-	if [ "$fresh" = 1 ] && ! grep -q . "$CONF_DIR/users" 2>/dev/null; then
-		"$BIN" user add "${FIRST_USER:-me}"
-		say "Добавьте подписку в Happ: + → по ссылке или по QR-коду. Ещё пользователи: s3-boost user add ИМЯ"
+	if grep -q . "$CONF_DIR/users" 2>/dev/null; then
+		# новая версия или новый бакет: конфиги пользователей пересобираются, ссылки те же
+		say "Обновляю конфиги и подписки пользователей"
+		"$BIN" user refresh
+	elif [ "$fresh" = 1 ]; then
+		"$BIN" user add ${FIRST_USER:+"$FIRST_USER"}
+		say "Добавьте подписку в Happ: + → по ссылке или по QR-коду. Ещё пользователи: s3-boost user add"
 	fi
 	cat <<EOF
 
-Пользователи:  s3-boost user add ИМЯ | user del ИМЯ | user list | user show ИМЯ
+Пользователи:  s3-boost user add [ИМЯ] | user del ИМЯ | user list | user show ИМЯ
 Состояние:     s3-boost status        Журнал: journalctl -u s3-boost -f
 EOF
 }
