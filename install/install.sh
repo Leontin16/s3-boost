@@ -140,7 +140,7 @@ install_files() {
 quote() { local s=${2//\'/\'\\\'\'}; printf "%s='%s'\n" "$1" "$s"; }
 
 # parse_s3_url АДРЕС: S3_ENDPOINT и S3_BUCKET из адреса бакета. Понимает https://бакет.хранилище
-# (так адрес показывает консоль VK) и https://хранилище/бакет, с https:// и без
+# (так адрес показывают консоли хранилищ) и https://хранилище/бакет, с https:// и без
 parse_s3_url() {
 	local u=${1//[[:space:]]/} scheme=https host first
 	u=${u%/}
@@ -176,7 +176,7 @@ guess_region() {
 # ask_s3 ПОПЫТКА: адрес бакета и ключи; со второй попытки спрашивает и регион
 ask_s3() {
 	if [ -z "${S3_ENDPOINT:-}" ] || [ -z "${S3_BUCKET:-}" ]; then
-		ask S3_URL "Адрес бакета, например https://мой-бакет.hb.ru-msk.vkcloud-storage.ru"
+		ask S3_URL "Адрес бакета, например https://my-bucket.s3.example.com"
 		parse_s3_url "$S3_URL"
 		[ -n "$S3_BUCKET" ] || ask S3_BUCKET "Имя бакета"
 	fi
