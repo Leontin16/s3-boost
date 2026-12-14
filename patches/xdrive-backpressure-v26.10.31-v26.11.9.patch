@@ -1,0 +1,1537 @@
+diff --git a/transport/internet/xdrive/wal.go b/transport/internet/xdrive/wal.go
+index a05def4..2443e7a 100644
+--- a/transport/internet/xdrive/wal.go
++++ b/transport/internet/xdrive/wal.go
+@@ -50,23 +50,35 @@ type walWriter struct {
+ 	wg  sync.WaitGroup
+ 
+ 	mu       sync.Mutex
++	cond     *sync.Cond
+ 	buf      []byte
+ 	seq      int64
+ 	lastSize int
+ 	held     int
+ 	closed   bool
+ 	err      error
++
++	ackWindow
+ }
+ 
+ func newWALWriter(ctx context.Context, storage Storage, prefix string, p params) *walWriter {
+ 	w := &walWriter{
+-		ctx:     ctx,
+-		storage: storage,
+-		prefix:  prefix,
+-		params:  p,
+-		sem:     make(chan struct{}, p.concurrency),
+-	}
++		ctx:       ctx,
++		storage:   storage,
++		prefix:    prefix,
++		params:    p,
++		sem:       make(chan struct{}, p.concurrency),
++		ackWindow: newAckWindow(p),
++	}
++	w.cond = sync.NewCond(&w.mu)
++	// a Write waiting for the window must not outlive the session
++	context.AfterFunc(ctx, func() {
++		w.mu.Lock()
++		w.cond.Broadcast()
++		w.mu.Unlock()
++	})
+ 	go w.flushLoop()
++	go w.ackLoop()
+ 	return w
+ }
+ 
+@@ -83,6 +95,13 @@ func (w *walWriter) Write(p []byte) (int, error) {
+ 
+ 	w.buf = append(w.buf, p...)
+ 	for len(w.buf) >= w.segmentBytes {
++		if err := w.waitRoomLocked(); err != nil {
++			return 0, err
++		}
++		if w.closed {
++			// Close took the rest of the buffer while this Write waited
++			return len(p), nil
++		}
+ 		if err := w.flushLocked(); err != nil {
+ 			return 0, err
+ 		}
+@@ -100,7 +119,10 @@ func (w *walWriter) flushLoop() {
+ 			return
+ 		case <-ticker.C:
+ 			w.mu.Lock()
+-			if !w.closed && w.err == nil && len(w.buf) > 0 && w.readyToFlush() {
++			if !w.closed && w.err == nil && len(w.buf) > 0 && !w.roomLocked() {
++				// the next tick flushes once the peer has taken some of the window
++				w.wantAcksLocked()
++			} else if !w.closed && w.err == nil && len(w.buf) > 0 && w.readyToFlush() {
+ 				w.flushLocked()
+ 			}
+ 			done := w.closed || w.err != nil
+@@ -149,6 +171,7 @@ func (w *walWriter) flushLocked() error {
+ 	}
+ 	w.lastSize = len(w.buf)
+ 	w.held = 0
++	w.sentLocked(seq, n)
+ 
+ 	w.wg.Add(1)
+ 	go w.upload(seq, chunk)
+@@ -157,6 +180,12 @@ func (w *walWriter) flushLocked() error {
+ 
+ func (w *walWriter) upload(seq int64, chunk []byte) {
+ 	defer w.wg.Done()
++	stored := false
++	defer func() {
++		w.mu.Lock()
++		w.uploadedLocked(seq, stored)
++		w.mu.Unlock()
++	}()
+ 
+ 	select {
+ 	case w.sem <- struct{}{}:
+@@ -170,9 +199,12 @@ func (w *walWriter) upload(seq int64, chunk []byte) {
+ 		if w.err == nil {
+ 			w.err = errors.New("failed to store segment").Base(err)
+ 		}
++		w.cond.Broadcast()
+ 		w.mu.Unlock()
+ 		w.storage.Put(w.ctx, objectName(w.prefix, seq, errSuffix), nil)
++		return
+ 	}
++	stored = true
+ }
+ 
+ func (w *walWriter) Close() error {
+@@ -185,6 +217,7 @@ func (w *walWriter) Close() error {
+ 	for len(w.buf) > 0 && w.err == nil {
+ 		w.flushLocked()
+ 	}
++	w.cond.Broadcast()
+ 	w.mu.Unlock()
+ 
+ 	w.wg.Wait()
+@@ -210,6 +243,8 @@ type walReader struct {
+ 	discards  chan string
+ 	wake      chan struct{}
+ 	holeSince time.Time
++	listedAt  time.Time
++	probeOn   bool
+ 
+ 	errMu sync.Mutex
+ 	err   error
+@@ -224,6 +259,7 @@ func newWALReader(ctx context.Context, storage Storage, prefix string, p params)
+ 		ch:       make(chan []byte, p.concurrency),
+ 		discards: make(chan string, 4*p.concurrency),
+ 		wake:     make(chan struct{}, 1),
++		probeOn:  probeFor(storage),
+ 	}
+ 	go r.run()
+ 	go r.discardLoop()
+@@ -292,6 +328,9 @@ func (r *walReader) run() {
+ }
+ 
+ func (r *walReader) poll() (advanced, eof bool, err error) {
++	if r.probing() {
++		return r.probe()
++	}
+ 	listed, err := r.storage.List(r.ctx, r.prefix)
+ 	if err != nil {
+ 		return false, false, err
+diff --git a/transport/internet/xdrive/wal_inflight_test.go b/transport/internet/xdrive/wal_inflight_test.go
+new file mode 100644
+index 0000000..5bdf973
+--- /dev/null
++++ b/transport/internet/xdrive/wal_inflight_test.go
+@@ -0,0 +1,183 @@
++package xdrive
++
++import (
++	"bytes"
++	"context"
++	"net/url"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++// gateStorage holds every segment upload until the gate opens, like a storage
++// far slower than the target
++type gateStorage struct {
++	Storage
++	gate chan struct{}
++	puts atomic.Int64
++}
++
++func (s *gateStorage) Put(ctx context.Context, name string, data []byte) error {
++	select {
++	case <-s.gate:
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++	s.puts.Add(1)
++	return s.Storage.Put(ctx, name, data)
++}
++
++// With the window off a storage slower than the target still holds the
++// writer: at most `concurrency` segments wait in memory (XTLS/Xray-core#7208)
++func TestInflightBoundsMemory(t *testing.T) {
++	withWindow(t, 0, 0, time.Minute)
++	local, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	storage := &gateStorage{Storage: local, gate: make(chan struct{})}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	p := windowParams()
++
++	writer := newWALWriter(ctx, storage, "slow", p)
++	data := pattern(64 * testSegment)
++	var written atomic.Int64
++	done := make(chan error, 1)
++	go func() {
++		for off := 0; off < len(data); off += testSegment {
++			if _, err := writer.Write(data[off : off+testSegment]); err != nil {
++				done <- err
++				return
++			}
++			written.Add(testSegment)
++		}
++		done <- nil
++	}()
++
++	time.Sleep(300 * time.Millisecond)
++	writer.mu.Lock()
++	inflight, limit := writer.inflight, writer.inflightLimit
++	writer.mu.Unlock()
++	if inflight > limit {
++		t.Fatalf("%d segments in flight with a limit of %d", inflight, limit)
++	}
++	if got := written.Load(); got > int64(limit+1)*testSegment {
++		t.Fatalf("a stuck storage let %d bytes into memory, limit %d segments", got, limit)
++	}
++
++	close(storage.gate)
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("Write: %v", err)
++		}
++	case <-time.After(testPatience):
++		t.Fatal("the writer stayed held after the storage caught up")
++	}
++	if err := writer.Close(); err != nil {
++		t.Fatalf("Close: %v", err)
++	}
++	reader := newWALReader(ctx, storage, "slow", p)
++	if got := readStream(t, reader, len(data)); !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++}
++
++// Readers from Xray after v26.11.9 consume without deleting. The window turns
++// off for such a peer and the stream goes on, with the in-flight limit only
++func TestWindowTurnsOffWithoutDeletes(t *testing.T) {
++	withWindow(t, 4*testSegment, 0, time.Minute)
++	withNoAck(t, 300*time.Millisecond)
++	storage, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	writer := newWALWriter(ctx, storage, "keep", windowParams())
++	data := pattern(32 * testSegment)
++	done := make(chan error, 1)
++	go func() {
++		for off := 0; off < len(data); off += testSegment {
++			if _, err := writer.Write(data[off : off+testSegment]); err != nil {
++				done <- err
++				return
++			}
++		}
++		done <- writer.Close()
++	}()
++
++	// a peer that reads every segment by name and deletes none
++	var got []byte
++	deadline := time.Now().Add(testPatience)
++	for seq := int64(0); len(got) < len(data); {
++		if time.Now().After(deadline) {
++			t.Fatalf("read %d of %d bytes", len(got), len(data))
++		}
++		chunk, err := storage.Get(ctx, objectName("keep", seq, segSuffix))
++		if err != nil {
++			time.Sleep(10 * time.Millisecond)
++			continue
++		}
++		got = append(got, chunk...)
++		seq++
++	}
++	if !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("Write or Close: %v", err)
++		}
++	case <-time.After(testPatience):
++		t.Fatal("a peer that does not delete held the writer")
++	}
++	writer.mu.Lock()
++	on := writer.windowed()
++	writer.mu.Unlock()
++	if on {
++		t.Fatal("the window stayed on without a single ack")
++	}
++	if n := countSuffix(t, storage, "keep", errSuffix); n != 0 {
++		t.Fatal("a working peer got a failure marker")
++	}
++	if n := countSuffix(t, storage, "keep", endSuffix); n != 1 {
++		t.Fatal("the stream did not end")
++	}
++}
++
++// Probing by name is on by default for VK Object Storage only
++func TestProbeDefault(t *testing.T) {
++	old := probeSetting
++	t.Cleanup(func() { probeSetting = old })
++	s3At := func(host string) Storage {
++		return &s3Storage{s3Shared: &s3Shared{base: url.URL{Scheme: "https", Host: host}}}
++	}
++	local, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	cases := []struct {
++		setting string
++		storage Storage
++		want    bool
++	}{
++		{"", s3At("hb.ru-msk.vkcloud-storage.ru"), true},
++		{"", s3At("my-bucket.hb.ru-msk.vkcloud-storage.ru:443"), true},
++		{"", s3At("storage.yandexcloud.net"), false},
++		{"", s3At("evilvkcloud-storage.ru"), false},
++		{"", local, false},
++		{"1", local, true},
++		{"1", s3At("storage.yandexcloud.net"), true},
++		{"0", s3At("hb.ru-msk.vkcloud-storage.ru"), false},
++	}
++	for _, c := range cases {
++		probeSetting = c.setting
++		if got := probeFor(c.storage); got != c.want {
++			t.Errorf("setting %q, %T %v: probe %v, want %v", c.setting, c.storage, c.storage, got, c.want)
++		}
++	}
++}
+diff --git a/transport/internet/xdrive/wal_orphan.go b/transport/internet/xdrive/wal_orphan.go
+new file mode 100644
+index 0000000..10d89c5
+--- /dev/null
++++ b/transport/internet/xdrive/wal_orphan.go
+@@ -0,0 +1,100 @@
++package xdrive
++
++import (
++	"context"
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++// A session lives in the listener that accepted it, and the listener deletes
++// its announcement at once. A server that restarts forgets its sessions while
++// their clients go on writing and polling: no announcement brings them to the
++// new listener, and a client sees no error, so it never dials again. Every
++// stream it opens hangs until the user reconnects.
++//
++// orphanLoop lists the streams every XRAY_XDRIVE_ORPHAN_SECONDS (5; 0 turns it
++// off) and fails each session that this listener did not accept and that is
++// there on orphanSightings listings in a row: it stores a failure marker right
++// after the last downlink segment and one far ahead. A reader that is at the
++// first one fails on its next poll, any other one after its hole timeout
++// (30 s by default). Either way the client dials a new session, which this
++// listener accepts. Clients need no change.
++var (
++	orphanEvery     = time.Duration(windowEnv("XRAY_XDRIVE_ORPHAN_SECONDS", 5)) * time.Second
++	orphanSightings = 2
++)
++
++const orphanFarSeq = 999999999
++
++func (l *Listener) orphanLoop(logCtx context.Context, every time.Duration) {
++	if every <= 0 {
++		return
++	}
++	seen := make(map[string]int)
++	marked := make(map[string]bool)
++	for {
++		select {
++		case <-l.ctx.Done():
++			return
++		case <-time.After(every):
++		}
++		listed, err := l.storage.List(l.ctx, streamsDir)
++		if err != nil {
++			continue
++		}
++		present := make(map[string]bool, len(listed))
++		var orphans []string
++		l.mu.Lock()
++		for _, entry := range listed {
++			session := entry.Name
++			present[session] = true
++			if l.active[session] || !l.handled[session].IsZero() || marked[session] {
++				delete(seen, session)
++				continue
++			}
++			seen[session]++
++			if seen[session] >= orphanSightings {
++				orphans = append(orphans, session)
++			}
++		}
++		l.mu.Unlock()
++		for session := range seen {
++			if !present[session] {
++				delete(seen, session)
++			}
++		}
++		for session := range marked {
++			if !present[session] {
++				delete(marked, session)
++			}
++		}
++		for _, session := range orphans {
++			delete(seen, session)
++			if err := l.failOrphan(session); err != nil {
++				errors.LogInfoInner(logCtx, err, "failed to mark session ", session, " of a previous run")
++				continue
++			}
++			marked[session] = true
++			errors.LogWarning(logCtx, "failed session ", session, " of a previous run, its client dials again")
++		}
++	}
++}
++
++func (l *Listener) failOrphan(session string) error {
++	prefix := downlinkPrefix(session)
++	next := int64(0)
++	listed, err := l.storage.List(l.ctx, prefix)
++	if err != nil {
++		return err
++	}
++	for _, entry := range listed {
++		if seq, ok := parseEntry(entry.Name); ok && seq < orphanFarSeq && seq >= next {
++			next = seq + 1
++		}
++	}
++	if err := l.storage.Put(l.ctx, objectName(prefix, next, errSuffix), nil); err != nil {
++		return err
++	}
++	return l.storage.Put(l.ctx, objectName(prefix, orphanFarSeq, errSuffix), nil)
++}
+diff --git a/transport/internet/xdrive/wal_orphan_test.go b/transport/internet/xdrive/wal_orphan_test.go
+new file mode 100644
+index 0000000..39489f6
+--- /dev/null
++++ b/transport/internet/xdrive/wal_orphan_test.go
+@@ -0,0 +1,176 @@
++package xdrive
++
++import (
++	"context"
++	"io"
++	"strings"
++	"testing"
++	"time"
++)
++
++func orphanListener(t *testing.T, ctx context.Context) (*Listener, Storage) {
++	t.Helper()
++	storage, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	return &Listener{
++		ctx:       ctx,
++		storage:   storage,
++		params:    paramsFromConfig(&Config{PollIntervalMs: 5, MaxPollIntervalMs: 20, HoleTimeoutMs: 300}),
++		active:    make(map[string]bool),
++		handled:   make(map[string]time.Time),
++		idleSince: make(map[string]time.Time),
++	}, storage
++}
++
++func orphanPut(t *testing.T, s Storage, name string) {
++	t.Helper()
++	if err := s.Put(context.Background(), name, []byte("x")); err != nil {
++		t.Fatalf("put %s: %v", name, err)
++	}
++}
++
++func orphanNames(t *testing.T, s Storage, prefix string) string {
++	t.Helper()
++	listed, err := s.List(context.Background(), prefix)
++	if err != nil {
++		return ""
++	}
++	var out []string
++	for _, e := range listed {
++		out = append(out, e.Name)
++	}
++	return strings.Join(out, " ")
++}
++
++// readerFailed: Err is io.EOF while a reader runs without an error
++func readerFailed(r *walReader) bool {
++	err := r.Err()
++	return err != nil && err != io.EOF
++}
++
++func orphanWait(t *testing.T, what string, ok func() bool) {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for !ok() {
++		if time.Now().After(deadline) {
++			t.Fatalf("timed out waiting for %s", what)
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++}
++
++// A session of a previous run gets both markers; the sessions of this listener
++// and a session announced but not yet accepted are left alone
++func TestOrphanMarksOnlySessionsOfPreviousRun(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	l, s := orphanListener(t, ctx)
++
++	orphanPut(t, s, objectName(uplinkPrefix("old"), 7, segSuffix))
++	orphanPut(t, s, objectName(downlinkPrefix("old"), 3, segSuffix))
++	orphanPut(t, s, objectName(downlinkPrefix("old"), 4, segSuffix))
++	orphanPut(t, s, objectName(uplinkPrefix("live"), 0, segSuffix))
++	orphanPut(t, s, objectName(uplinkPrefix("done"), 0, segSuffix))
++	l.active["live"] = true
++	l.handled["live"] = time.Now()
++	l.handled["done"] = time.Now()
++
++	go l.orphanLoop(ctx, 10*time.Millisecond)
++	orphanWait(t, "the markers of the old session", func() bool {
++		return strings.Contains(orphanNames(t, s, downlinkPrefix("old")), "999999999.err")
++	})
++	if got := orphanNames(t, s, downlinkPrefix("old")); !strings.Contains(got, "000000005.err") {
++		t.Fatalf("no marker after the last downlink segment: %s", got)
++	}
++	time.Sleep(50 * time.Millisecond)
++	for _, session := range []string{"live", "done"} {
++		if got := orphanNames(t, s, downlinkPrefix(session)); got != "" {
++			t.Fatalf("session %s of this listener was marked: %s", session, got)
++		}
++	}
++}
++
++// A reader of a release that keeps consumed segments fails at the marker after
++// them on its next poll
++func TestOrphanFailsReaderAtMarker(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	l, s := orphanListener(t, ctx)
++	orphanPut(t, s, objectName(uplinkPrefix("kept"), 0, segSuffix))
++	orphanPut(t, s, objectName(downlinkPrefix("kept"), 0, segSuffix))
++	orphanPut(t, s, objectName(downlinkPrefix("kept"), 1, segSuffix))
++
++	go l.orphanLoop(ctx, 10*time.Millisecond)
++	orphanWait(t, "the markers", func() bool {
++		return strings.Contains(orphanNames(t, s, downlinkPrefix("kept")), "999999999.err")
++	})
++	r := newWALReader(ctx, s, downlinkPrefix("kept"), l.params)
++	for range 2 {
++		select {
++		case <-r.chunks():
++		case <-time.After(5 * time.Second):
++			t.Fatal("the reader did not read the segments before the marker")
++		}
++	}
++	start := time.Now()
++	orphanWait(t, "the reader to fail", func() bool { return readerFailed(r) })
++	if err := r.Err(); !strings.Contains(err.Error(), "could not store segment 2") {
++		t.Fatalf("unexpected error: %v", err)
++	}
++	if elapsed := time.Since(start); elapsed >= l.holeTimeout {
++		t.Fatalf("the reader waited for the hole timeout: %v", elapsed)
++	}
++}
++
++// A reader that deleted what it consumed fails at the hole timeout
++func TestOrphanFailsReaderPastMarker(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	l, s := orphanListener(t, ctx)
++	orphanPut(t, s, objectName(uplinkPrefix("gone"), 0, segSuffix))
++	orphanPut(t, s, downlinkPrefix("gone")+"/keep")
++	orphanPut(t, s, objectName(downlinkPrefix("gone"), 0, segSuffix))
++	orphanPut(t, s, objectName(downlinkPrefix("gone"), 1, segSuffix))
++
++	r := newWALReader(ctx, s, downlinkPrefix("gone"), l.params)
++	for range 2 {
++		select {
++		case <-r.chunks():
++		case <-time.After(5 * time.Second):
++			t.Fatal("the reader did not read the segments")
++		}
++	}
++	orphanWait(t, "the consumed segments to go", func() bool { return orphanNames(t, s, downlinkPrefix("gone")) == "keep" })
++	if readerFailed(r) {
++		t.Fatalf("the reader failed before the markers: %v", r.Err())
++	}
++
++	start := time.Now()
++	go l.orphanLoop(ctx, 10*time.Millisecond)
++	orphanWait(t, "the reader to fail", func() bool { return readerFailed(r) })
++	if elapsed := time.Since(start); elapsed < l.holeTimeout {
++		t.Fatalf("the reader failed before its hole timeout: %v", elapsed)
++	}
++	if err := r.Err(); !strings.Contains(err.Error(), "never arrived") {
++		t.Fatalf("unexpected error: %v", err)
++	}
++}
++
++func TestOrphanOff(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	l, s := orphanListener(t, ctx)
++	orphanPut(t, s, objectName(uplinkPrefix("old"), 0, segSuffix))
++	done := make(chan struct{})
++	go func() { l.orphanLoop(ctx, 0); close(done) }()
++	select {
++	case <-done:
++	case <-time.After(time.Second):
++		t.Fatal("orphanLoop runs while it is off")
++	}
++	if got := orphanNames(t, s, downlinkPrefix("old")); got != "" {
++		t.Fatalf("marked while off: %s", got)
++	}
++}
+diff --git a/transport/internet/xdrive/wal_probe.go b/transport/internet/xdrive/wal_probe.go
+new file mode 100644
+index 0000000..e3bf39e
+--- /dev/null
++++ b/transport/internet/xdrive/wal_probe.go
+@@ -0,0 +1,108 @@
++package xdrive
++
++import (
++	"os"
++	"strings"
++	"sync"
++	"time"
++)
++
++// A walReader learns of new segments from a listing, and on some storages a
++// listing takes several times longer than a read (VK Object Storage: 0.3-1.4 s
++// against 0.2 s from Poland). The reader knows the name of the segment it waits
++// for, so between listings it reads that name directly. A listing still runs
++// every probeListEvery: only a listing shows end and failure markers and
++// segments past a hole. Peers need no change, the objects are the same.
++//
++// Reads that find nothing are not free everywhere: Yandex and MWS bill every
++// GET, 404 included. So by default only VK Object Storage probes;
++// XRAY_XDRIVE_PROBE_GET=1 turns it on for any storage, =0 off everywhere.
++var (
++	probeSetting   = strings.TrimSpace(os.Getenv("XRAY_XDRIVE_PROBE_GET"))
++	probeListEvery = time.Duration(windowEnv("XRAY_XDRIVE_LIST_EVERY_MS", 1000)) * time.Millisecond
++)
++
++// probeFor says whether a reader on this storage reads by name between listings
++func probeFor(storage Storage) bool {
++	switch probeSetting {
++	case "0", "false", "off":
++		return false
++	case "":
++		s3, ok := storage.(*s3Storage)
++		if !ok || s3.s3Shared == nil {
++			return false
++		}
++		host := strings.ToLower(s3.base.Hostname())
++		return host == "vkcloud-storage.ru" || strings.HasSuffix(host, ".vkcloud-storage.ru")
++	default:
++		return true
++	}
++}
++
++func (r *walReader) probing() bool {
++	if !r.probeOn || time.Since(r.listedAt) >= probeListEvery {
++		r.listedAt = time.Now()
++		return false
++	}
++	return true
++}
++
++// probe reads the next segment by name and, once it is there, the ones after
++// it in parallel, as a listing would have found them. A failed read is not a
++// failed stream: the next poll lists, and the listing decides
++func (r *walReader) probe() (advanced, eof bool, err error) {
++	for {
++		n := 1
++		if advanced {
++			n = r.concurrency
++		}
++		chunks, found := r.readNext(n)
++		if found < 0 {
++			r.listedAt = time.Time{}
++			return advanced, false, nil
++		}
++		for _, chunk := range chunks[:found] {
++			select {
++			case r.ch <- chunk:
++			case <-r.ctx.Done():
++				return advanced, true, nil
++			}
++			r.discard(objectName(r.prefix, r.seq, segSuffix))
++			r.seq++
++			advanced = true
++		}
++		if found < n {
++			return advanced, false, nil
++		}
++	}
++}
++
++// readNext reads n segments from r.seq on and says how many of them in a row
++// are there, or -1 when a read failed for another reason than a missing object
++func (r *walReader) readNext(n int) ([][]byte, int) {
++	chunks := make([][]byte, n)
++	failures := make([]error, n)
++	var wg sync.WaitGroup
++	for i := range n {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			chunks[i], failures[i] = r.storage.Get(r.ctx, objectName(r.prefix, r.seq+int64(i), segSuffix))
++		}(i)
++	}
++	wg.Wait()
++
++	for i := range n {
++		switch failures[i] {
++		case nil:
++		case errNotFound:
++			return chunks, i
++		default:
++			if i == 0 {
++				return nil, -1
++			}
++			return chunks, i
++		}
++	}
++	return chunks, n
++}
+diff --git a/transport/internet/xdrive/wal_probe_test.go b/transport/internet/xdrive/wal_probe_test.go
+new file mode 100644
+index 0000000..eef5aaa
+--- /dev/null
++++ b/transport/internet/xdrive/wal_probe_test.go
+@@ -0,0 +1,126 @@
++package xdrive
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++type countingStorage struct {
++	Storage
++	lists atomic.Int64
++	gets  atomic.Int64
++}
++
++func (s *countingStorage) List(ctx context.Context, prefix string) ([]Entry, error) {
++	s.lists.Add(1)
++	return s.Storage.List(ctx, prefix)
++}
++
++func (s *countingStorage) Get(ctx context.Context, name string) ([]byte, error) {
++	s.gets.Add(1)
++	return s.Storage.Get(ctx, name)
++}
++
++func withProbe(t *testing.T, on bool, every time.Duration) {
++	t.Helper()
++	oldSetting, oldEvery := probeSetting, probeListEvery
++	probeSetting, probeListEvery = "0", every
++	if on {
++		probeSetting = "1"
++	}
++	t.Cleanup(func() { probeSetting, probeListEvery = oldSetting, oldEvery })
++}
++
++func newCountingStorage(t *testing.T) *countingStorage {
++	t.Helper()
++	local, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	return &countingStorage{Storage: local}
++}
++
++// Segments that come one by one arrive in order with reads by name, and the
++// reader lists only at its start
++func TestProbeReadsByName(t *testing.T) {
++	withProbe(t, true, time.Hour)
++	storage := newCountingStorage(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	reader := newWALReader(ctx, storage, "probe", windowParams())
++	data := pattern(10 * testSegment)
++	go func() {
++		for i := 0; i < 10; i++ {
++			time.Sleep(20 * time.Millisecond)
++			storage.Put(ctx, objectName("probe", int64(i), segSuffix), data[i*testSegment:(i+1)*testSegment])
++		}
++	}()
++
++	if got := readStream(t, reader, len(data)); !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++	if n := storage.lists.Load(); n > 1 {
++		t.Fatalf("the reader listed %d times, want only the first poll", n)
++	}
++	if storage.gets.Load() < 10 {
++		t.Fatalf("only %d reads for 10 segments", storage.gets.Load())
++	}
++}
++
++// The end marker is seen by the periodic listing, after the segments before it
++func TestProbeSeesEnd(t *testing.T) {
++	withProbe(t, true, 100*time.Millisecond)
++	storage := newCountingStorage(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	data := pattern(2 * testSegment)
++	reader := newWALReader(ctx, storage, "end", windowParams())
++	time.Sleep(50 * time.Millisecond)
++	storage.Put(ctx, objectName("end", 0, segSuffix), data[:testSegment])
++	storage.Put(ctx, objectName("end", 1, segSuffix), data[testSegment:])
++	storage.Put(ctx, objectName("end", 2, endSuffix), nil)
++
++	if got := readStream(t, reader, len(data)); !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++	select {
++	case _, ok := <-reader.chunks():
++		if ok {
++			t.Fatal("data after the end")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the reader missed the end marker")
++	}
++	if err := reader.Err(); err != io.EOF {
++		t.Fatalf("Err returned %v, want EOF", err)
++	}
++}
++
++// XRAY_XDRIVE_PROBE_GET=0 keeps a listing on every poll
++func TestProbeOff(t *testing.T) {
++	withProbe(t, false, time.Hour)
++	storage := newCountingStorage(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	reader := newWALReader(ctx, storage, "off", windowParams())
++	data := pattern(4 * testSegment)
++	go func() {
++		for i := 0; i < 4; i++ {
++			time.Sleep(20 * time.Millisecond)
++			storage.Put(ctx, objectName("off", int64(i), segSuffix), data[i*testSegment:(i+1)*testSegment])
++		}
++	}()
++	if got := readStream(t, reader, len(data)); !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++	if n := storage.lists.Load(); n < 3 {
++		t.Fatalf("the reader listed %d times with probing off", n)
++	}
++}
+diff --git a/transport/internet/xdrive/wal_window.go b/transport/internet/xdrive/wal_window.go
+new file mode 100644
+index 0000000..7801581
+--- /dev/null
++++ b/transport/internet/xdrive/wal_window.go
+@@ -0,0 +1,329 @@
++package xdrive
++
++import (
++	"context"
++	"os"
++	"strconv"
++	"strings"
++	"time"
++
++	"github.com/xtls/xray-core/common/errors"
++)
++
++// Upstream (v26.10.31 to v26.11.9) a walWriter takes every Write at once and
++// starts one upload goroutine per segment, each holding its copy until one of
++// `concurrency` upload slots frees. A target faster than the storage piles the
++// rest of a download up in memory until the process is killed, and a peer that
++// is gone gets the whole rest of the download stored for it (XTLS/Xray-core#7208).
++//
++// Two limits hold a Write instead:
++//
++//   - In flight: at most `concurrency` segments are waiting for or in an upload.
++//     This bounds memory whatever the peer does, as upstream main does since
++//     XTLS/Xray-core#7548.
++//   - The window: at most XRAY_XDRIVE_WINDOW_BYTES or _SEGMENTS stored and not yet
++//     consumed by the peer. This holds the target when the phone reads slowly or
++//     is gone, and fails the stream with a marker after XRAY_XDRIVE_STALL_SECONDS
++//     without progress.
++//
++// The peer acks without knowing it: its walReader deletes each segment it has
++// consumed, in order. A segment stored before a listing started that is not in
++// the listing has been consumed, and so has everything before it, which also
++// covers the deletes a reader drops when its queue is full.
++//
++// Readers from Xray after v26.11.9 leave consumed downlink segments to the
++// server's idle-session collector and never delete them. A writer that sees no
++// ack at all for XRAY_XDRIVE_NOACK_SECONDS with the window full turns the window
++// off for its stream and keeps only the in-flight limit, so such peers work and
++// memory stays bounded. Peers need no change.
++var (
++	windowBytes    = windowEnv("XRAY_XDRIVE_WINDOW_BYTES", 8<<20)
++	windowSegments = windowEnv("XRAY_XDRIVE_WINDOW_SEGMENTS", 256)
++	windowStall    = time.Duration(windowEnv("XRAY_XDRIVE_STALL_SECONDS", 90)) * time.Second
++	windowNoAck    = time.Duration(windowEnv("XRAY_XDRIVE_NOACK_SECONDS", 10)) * time.Second
++	ackPoll        = 100 * time.Millisecond
++)
++
++func windowEnv(name string, fallback int) int {
++	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err == nil {
++		return value
++	}
++	return fallback
++}
++
++type ackWindow struct {
++	limitBytes    int
++	limitSegments int64
++	stall         time.Duration
++	noAck         time.Duration
++
++	inflight      int // segments waiting for or in an upload
++	inflightLimit int
++
++	off           bool // the peer never deleted a consumed segment
++	ackSeen       bool
++	sizes         map[int64]int // segments sent and not acked yet
++	unackedBytes  int
++	acked         int64 // every segment before it was consumed
++	stored        map[int64]bool
++	storedThrough int64 // every segment before it is stored
++	closedSince   time.Time
++	progressAt    time.Time
++	ackWake       chan struct{}
++}
++
++func newAckWindow(p params) ackWindow {
++	return ackWindow{
++		limitBytes:    windowBytes,
++		limitSegments: int64(windowSegments),
++		stall:         windowStall,
++		noAck:         windowNoAck,
++		inflightLimit: max(p.concurrency, 1),
++		sizes:         make(map[int64]int),
++		stored:        make(map[int64]bool),
++		ackWake:       make(chan struct{}, 1),
++	}
++}
++
++// windowed is false with XRAY_XDRIVE_WINDOW_BYTES=0 and once the peer turned out
++// not to delete what it consumed. The in-flight limit stays either way.
++func (w *walWriter) windowed() bool {
++	return w.limitBytes > 0 && !w.off
++}
++
++func (w *walWriter) roomLocked() bool {
++	return w.inflight < w.inflightLimit && w.windowRoomLocked()
++}
++
++func (w *walWriter) windowRoomLocked() bool {
++	if !w.windowed() {
++		return true
++	}
++	return w.unackedBytes < w.limitBytes && (w.limitSegments <= 0 || w.seq-w.acked < w.limitSegments)
++}
++
++// halfFullLocked starts the listing early enough that a peer keeping up never
++// finds the window closed
++func (w *walWriter) halfFullLocked() bool {
++	if !w.windowed() {
++		return false
++	}
++	return w.unackedBytes >= w.limitBytes/2 || w.limitSegments > 0 && w.seq-w.acked >= w.limitSegments/2
++}
++
++func (w *walWriter) sentLocked(seq int64, n int) {
++	w.inflight++
++	if !w.windowed() {
++		return
++	}
++	w.sizes[seq] = n
++	w.unackedBytes += n
++	if w.halfFullLocked() {
++		w.wantAcksLocked()
++	}
++}
++
++// uploadedLocked frees the in-flight slot of a segment whose upload ended,
++// stored or not, and wakes a Write waiting for it
++func (w *walWriter) uploadedLocked(seq int64, stored bool) {
++	w.inflight--
++	if stored {
++		w.storedLocked(seq)
++	}
++	w.cond.Broadcast()
++}
++
++func (w *walWriter) storedLocked(seq int64) {
++	if !w.windowed() {
++		return
++	}
++	w.stored[seq] = true
++	for w.stored[w.storedThrough] {
++		delete(w.stored, w.storedThrough)
++		w.storedThrough++
++	}
++}
++
++func (w *walWriter) wantAcksLocked() {
++	if !w.windowed() {
++		return
++	}
++	select {
++	case w.ackWake <- struct{}{}:
++	default:
++	}
++}
++
++// waitRoomLocked holds a Write, with w.mu held, until the next segment fits.
++// It returns nil without room when the writer is closed: Close takes the rest
++func (w *walWriter) waitRoomLocked() error {
++	for !w.roomLocked() {
++		if w.err != nil {
++			return w.err
++		}
++		if w.closed {
++			return nil
++		}
++		if err := w.ctx.Err(); err != nil {
++			return err
++		}
++		if !w.windowRoomLocked() {
++			w.wantAcksLocked()
++		}
++		w.cond.Wait()
++	}
++	return w.err
++}
++
++func (w *walWriter) ackLoop() {
++	if !w.windowed() {
++		return
++	}
++	for {
++		select {
++		case <-w.ctx.Done():
++			return
++		case <-w.ackWake:
++		}
++		w.trackAcks()
++		w.mu.Lock()
++		off := !w.windowed()
++		w.mu.Unlock()
++		if off {
++			return
++		}
++	}
++}
++
++// trackAcks lists what the peer has not consumed while the window is at least
++// half full. A window that stays closed with no progress for the stall timeout
++// means the peer is gone or stuck: the stream fails, instead of holding its
++// targets and polling the storage for minutes. A peer that never acked at all
++// is one that does not delete: the window turns off for this stream
++func (w *walWriter) trackAcks() {
++	delay := ackPoll
++	for {
++		w.mu.Lock()
++		if w.closed || w.err != nil || !w.halfFullLocked() {
++			w.closedSince = time.Time{}
++			w.mu.Unlock()
++			return
++		}
++		storedThrough := w.storedThrough
++		w.mu.Unlock()
++
++		listed, err := w.storage.List(w.ctx, w.prefix)
++		if w.ctx.Err() != nil {
++			return
++		}
++
++		w.mu.Lock()
++		now := time.Now()
++		if err == nil && w.ackLocked(listed, storedThrough) {
++			w.progressAt = now
++			w.cond.Broadcast()
++			delay = ackPoll
++		} else {
++			delay = min(delay*2, max(w.maxPollInterval, ackPoll))
++		}
++		switch {
++		case w.closed || w.err != nil:
++			w.mu.Unlock()
++			return
++		case w.windowRoomLocked():
++			w.closedSince = time.Time{}
++		default:
++			if w.closedSince.IsZero() {
++				w.closedSince = now
++			}
++			if !w.ackSeen && now.Sub(w.closedSince) >= w.noAck {
++				w.turnOffLocked()
++				w.mu.Unlock()
++				errors.LogInfo(context.Background(), "XDRIVE: the peer deleted no consumed segment in ", w.noAck,
++					" with the window full, the window is off for ", w.prefix,
++					" (readers from Xray after v26.11.9 leave segments to the server)")
++				return
++			}
++			since := w.closedSince
++			if w.progressAt.After(since) {
++				since = w.progressAt
++			}
++			if now.Sub(since) >= w.stall {
++				w.failLocked(errors.New("the peer consumed nothing for ", w.stall, " with the window full"))
++				return
++			}
++		}
++		w.mu.Unlock()
++
++		timer := time.NewTimer(delay)
++		select {
++		case <-w.ctx.Done():
++			timer.Stop()
++			return
++		case <-timer.C:
++		}
++	}
++}
++
++func (w *walWriter) turnOffLocked() {
++	w.off = true
++	w.closedSince = time.Time{}
++	w.sizes, w.stored = nil, nil
++	w.unackedBytes = 0
++	w.cond.Broadcast()
++}
++
++// ackLocked moves acked past the segments the peer has consumed. Only those
++// stored before the listing started count: one stored later may be missing
++// from the listing without having been consumed
++func (w *walWriter) ackLocked(listed []Entry, storedThrough int64) bool {
++	present := make(map[int64]bool, len(listed))
++	for _, entry := range listed {
++		if !strings.HasSuffix(entry.Name, segSuffix) {
++			continue
++		}
++		if seq, ok := parseEntry(entry.Name); ok {
++			present[seq] = true
++		}
++	}
++
++	next := w.acked
++	for seq := storedThrough - 1; seq >= w.acked; seq-- {
++		if !present[seq] {
++			next = seq + 1
++			break
++		}
++	}
++	if next <= w.acked {
++		return false
++	}
++	for seq := w.acked; seq < next; seq++ {
++		w.unackedBytes -= w.sizes[seq]
++		delete(w.sizes, seq)
++	}
++	w.acked = next
++	w.ackSeen = true
++	return true
++}
++
++// failLocked is entered with w.mu held and returns with it released. It stops
++// the writer and stores a failure marker after the last segment, so a peer
++// that comes back fails this session and opens a new one instead of waiting
++// on it forever. Close waits for the marker, the storage of the session must
++// stay open until it is stored
++func (w *walWriter) failLocked(err error) {
++	w.err = err
++	seq := w.seq
++	w.wg.Add(1)
++	w.mu.Unlock()
++
++	errors.LogWarningInner(context.Background(), err, "XDRIVE: closing the stream ", w.prefix)
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	w.storage.Put(ctx, objectName(w.prefix, seq, errSuffix), nil)
++	cancel()
++	w.wg.Done()
++
++	w.mu.Lock()
++	w.cond.Broadcast()
++	w.mu.Unlock()
++}
+diff --git a/transport/internet/xdrive/wal_window_test.go b/transport/internet/xdrive/wal_window_test.go
+new file mode 100644
+index 0000000..0120a4f
+--- /dev/null
++++ b/transport/internet/xdrive/wal_window_test.go
+@@ -0,0 +1,320 @@
++package xdrive
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++const testSegment = 1024
++
++func withWindow(t *testing.T, limit, segments int, stall time.Duration) {
++	t.Helper()
++	oldBytes, oldSegments, oldStall, oldNoAck := windowBytes, windowSegments, windowStall, windowNoAck
++	windowBytes, windowSegments, windowStall, windowNoAck = limit, segments, stall, time.Hour
++	t.Cleanup(func() {
++		windowBytes, windowSegments, windowStall, windowNoAck = oldBytes, oldSegments, oldStall, oldNoAck
++	})
++}
++
++func withNoAck(t *testing.T, d time.Duration) {
++	t.Helper()
++	old := windowNoAck
++	windowNoAck = d
++	t.Cleanup(func() { windowNoAck = old })
++}
++
++func windowParams() params {
++	return paramsFromConfig(&Config{
++		SegmentBytes:      testSegment,
++		FlushIntervalMs:   5,
++		PollIntervalMs:    5,
++		MaxPollIntervalMs: 20,
++		HoleTimeoutMs:     2000,
++	})
++}
++
++func pattern(n int) []byte {
++	data := make([]byte, n)
++	for i := range data {
++		data[i] = byte(i*7 + i/251)
++	}
++	return data
++}
++
++func countSuffix(t *testing.T, storage Storage, prefix, suffix string) int {
++	t.Helper()
++	listed, err := storage.List(context.Background(), prefix)
++	if err != nil {
++		t.Fatalf("List: %v", err)
++	}
++	n := 0
++	for _, entry := range listed {
++		if strings.HasSuffix(entry.Name, suffix) {
++			n++
++		}
++	}
++	return n
++}
++
++func readStream(t *testing.T, reader *walReader, n int) []byte {
++	t.Helper()
++	var got []byte
++	deadline := time.After(testPatience)
++	for len(got) < n {
++		select {
++		case chunk, ok := <-reader.chunks():
++			if !ok {
++				t.Fatalf("stream ended after %d of %d bytes: %v", len(got), n, reader.Err())
++			}
++			got = append(got, chunk...)
++		case <-deadline:
++			t.Fatalf("read %d of %d bytes", len(got), n)
++		}
++	}
++	return got
++}
++
++// A peer that consumes nothing holds the writer at the window, and the data
++// written meanwhile stays out of memory and out of the storage
++func TestWindowHoldsWriter(t *testing.T) {
++	withWindow(t, 4*testSegment, 0, time.Minute)
++	storage, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	p := windowParams()
++
++	writer := newWALWriter(ctx, storage, "held", p)
++	data := pattern(32 * testSegment)
++	var written atomic.Int64
++	done := make(chan error, 1)
++	go func() {
++		for off := 0; off < len(data); off += testSegment {
++			if _, err := writer.Write(data[off : off+testSegment]); err != nil {
++				done <- err
++				return
++			}
++			written.Add(testSegment)
++		}
++		done <- nil
++	}()
++
++	time.Sleep(500 * time.Millisecond)
++	if got := written.Load(); got > 5*testSegment {
++		t.Fatalf("a peer that consumes nothing let %d bytes through a window of %d", got, 4*testSegment)
++	}
++	if n := countSuffix(t, storage, "held", segSuffix); n > 4 {
++		t.Fatalf("%d segments stored with a window of 4", n)
++	}
++
++	reader := newWALReader(ctx, storage, "held", p)
++	got := readStream(t, reader, len(data))
++	if !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("Write: %v", err)
++		}
++	case <-time.After(testPatience):
++		t.Fatal("the writer stayed held after the peer consumed everything")
++	}
++	if err := writer.Close(); err != nil {
++		t.Fatalf("Close: %v", err)
++	}
++	select {
++	case _, ok := <-reader.chunks():
++		if ok {
++			t.Fatal("data after the end")
++		}
++	case <-time.After(testPatience):
++		t.Fatal("the reader missed the end")
++	}
++	if err := reader.Err(); err != io.EOF {
++		t.Fatalf("Err returned %v, want EOF", err)
++	}
++}
++
++// A peer gone with the window full fails the stream, and the marker after the
++// last segment fails the peer's session once it reads up to it
++func TestWindowStallFailsWithMarker(t *testing.T) {
++	withWindow(t, 2*testSegment, 0, 300*time.Millisecond)
++	storage, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	p := windowParams()
++
++	writer := newWALWriter(ctx, storage, "gone", p)
++	data := pattern(8 * testSegment)
++	done := make(chan error, 1)
++	go func() {
++		for off := 0; off < len(data); off += testSegment {
++			if _, err := writer.Write(data[off : off+testSegment]); err != nil {
++				done <- err
++				return
++			}
++		}
++		done <- nil
++	}()
++
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("the writer took everything with nobody consuming")
++		}
++	case <-time.After(testPatience):
++		t.Fatal("the writer never gave up on a gone peer")
++	}
++	if err := writer.Close(); err == nil {
++		t.Fatal("Close after the stall returned nil")
++	}
++	if n := countSuffix(t, storage, "gone", errSuffix); n != 1 {
++		t.Fatalf("%d failure markers, want 1", n)
++	}
++	if n := countSuffix(t, storage, "gone", endSuffix); n != 0 {
++		t.Fatal("a failed stream stored an end marker")
++	}
++
++	reader := newWALReader(ctx, storage, "gone", p)
++	got := readStream(t, reader, 2*testSegment)
++	if !bytes.Equal(got, data[:2*testSegment]) {
++		t.Fatal("the segments before the marker arrived changed")
++	}
++	select {
++	case _, ok := <-reader.chunks():
++		if ok {
++			t.Fatal("data past the failure marker")
++		}
++	case <-time.After(testPatience):
++		t.Fatal("the reader did not stop at the failure marker")
++	}
++	if err := reader.Err(); err == nil || err == io.EOF {
++		t.Fatalf("Err returned %v, want a failure", err)
++	}
++}
++
++// A reader drops deletes when its queue is full; a later delete still acks
++// everything before it
++func TestWindowDroppedDelete(t *testing.T) {
++	withWindow(t, 3*testSegment, 0, time.Minute)
++	storage, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	writer := newWALWriter(ctx, storage, "dropped", windowParams())
++	data := pattern(4 * testSegment)
++	done := make(chan error, 1)
++	go func() {
++		for off := 0; off < len(data); off += testSegment {
++			if _, err := writer.Write(data[off : off+testSegment]); err != nil {
++				done <- err
++				return
++			}
++		}
++		done <- nil
++	}()
++
++	waitFor(t, "three stored segments", func() bool {
++		return countSuffix(t, storage, "dropped", segSuffix) == 3
++	})
++	select {
++	case <-done:
++		t.Fatal("the fourth segment went past a full window")
++	case <-time.After(200 * time.Millisecond):
++	}
++
++	// segment 0 was consumed but its delete got lost
++	for _, seq := range []int64{1, 2} {
++		if err := storage.Delete(ctx, objectName("dropped", seq, segSuffix)); err != nil {
++			t.Fatalf("Delete: %v", err)
++		}
++	}
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("Write: %v", err)
++		}
++	case <-time.After(testPatience):
++		t.Fatal("a lost delete pinned the window")
++	}
++	writer.Close()
++}
++
++// Writes smaller than a segment go out on the flush timer; the window must
++// not leave them waiting once the peer catches up
++func TestWindowSmallWrites(t *testing.T) {
++	withWindow(t, 2*testSegment, 0, time.Minute)
++	storage, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	p := windowParams()
++
++	writer := newWALWriter(ctx, storage, "small", p)
++	reader := newWALReader(ctx, storage, "small", p)
++	data := pattern(40 * testSegment)
++	go func() {
++		for off := 0; off < len(data); off += 100 {
++			end := min(off+100, len(data))
++			if _, err := writer.Write(data[off:end]); err != nil {
++				return
++			}
++			if off%1000 == 0 {
++				time.Sleep(time.Millisecond)
++			}
++		}
++		writer.Close()
++	}()
++	if got := readStream(t, reader, len(data)); !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++}
++
++// XRAY_XDRIVE_WINDOW_BYTES=0 drops the window and keeps the in-flight limit
++func TestWindowOff(t *testing.T) {
++	withWindow(t, 0, 0, time.Minute)
++	storage, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	writer := newWALWriter(ctx, storage, "off", windowParams())
++	data := pattern(16 * testSegment)
++	done := make(chan error, 1)
++	go func() {
++		for off := 0; off < len(data); off += testSegment {
++			if _, err := writer.Write(data[off : off+testSegment]); err != nil {
++				done <- err
++				return
++			}
++		}
++		done <- nil
++	}()
++	select {
++	case err := <-done:
++		if err != nil {
++			t.Fatalf("Write: %v", err)
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the writer waited with the window off")
++	}
++	writer.Close()
++}
+diff --git a/transport/internet/xdrive/xdrive.go b/transport/internet/xdrive/xdrive.go
+index f184c43..14538a1 100644
+--- a/transport/internet/xdrive/xdrive.go
++++ b/transport/internet/xdrive/xdrive.go
+@@ -319,6 +319,7 @@ func Serve(ctx context.Context, address net.Address, port net.Port, streamSettin
+ 
+ 	go listener.acceptLoop(ctx)
+ 	go listener.collectLoop(ctx)
++	go listener.orphanLoop(ctx, orphanEvery)
+ 
+ 	return listener, nil
+ }

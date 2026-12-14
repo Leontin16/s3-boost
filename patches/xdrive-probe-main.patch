@@ -1,0 +1,374 @@
+diff --git a/transport/internet/xdrive/wal.go b/transport/internet/xdrive/wal.go
+index 99cbca4..9c40728 100644
+--- a/transport/internet/xdrive/wal.go
++++ b/transport/internet/xdrive/wal.go
+@@ -313,6 +313,8 @@ type walReader struct {
+ 	discards  chan string
+ 	wake      chan struct{}
+ 	holeSince time.Time
++	listedAt  time.Time
++	probeOn   bool
+ 
+ 	errMu sync.Mutex
+ 	err   error
+@@ -329,6 +331,7 @@ func newWALReader(ctx context.Context, storage Storage, prefix string, p params,
+ 		ch:      make(chan []byte, p.concurrency),
+ 		wake:    make(chan struct{}, 1),
+ 		done:    make(chan struct{}),
++		probeOn: probeFor(storage),
+ 	}
+ 	if discard {
+ 		r.discards = make(chan string, 4*p.concurrency)
+@@ -407,6 +410,9 @@ func (r *walReader) run() {
+ }
+ 
+ func (r *walReader) poll() (advanced, eof bool, err error) {
++	if r.probing() {
++		return r.probe()
++	}
+ 	listed, err := r.storage.List(r.ctx, r.prefix)
+ 	if err != nil {
+ 		return false, false, err
+diff --git a/transport/internet/xdrive/wal_probe.go b/transport/internet/xdrive/wal_probe.go
+new file mode 100644
+index 0000000..b30c184
+--- /dev/null
++++ b/transport/internet/xdrive/wal_probe.go
+@@ -0,0 +1,129 @@
++package xdrive
++
++import (
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++)
++
++// A walReader learns of new segments from a listing, and on some storages a
++// listing takes several times longer than a read (VK Object Storage: 0.3-1.4 s
++// against 0.2 s from Poland). The reader knows the name of the segment it waits
++// for, so between listings it reads that name directly. A listing still runs
++// every probeListEvery: only a listing shows end and failure markers and
++// segments past a hole. Peers need no change, the objects are the same.
++//
++// Reads that find nothing are not free everywhere: Yandex and MWS bill every
++// GET, 404 included. So by default only VK Object Storage probes;
++// XRAY_XDRIVE_PROBE_GET=1 turns it on for any storage, =0 off everywhere.
++var (
++	probeSetting   = strings.TrimSpace(os.Getenv("XRAY_XDRIVE_PROBE_GET"))
++	probeListEvery = time.Duration(probeEnvInt("XRAY_XDRIVE_LIST_EVERY_MS", 1000)) * time.Millisecond
++)
++
++func probeEnvInt(name string, fallback int) int {
++	if value, err := strconv.Atoi(strings.TrimSpace(os.Getenv(name))); err == nil {
++		return value
++	}
++	return fallback
++}
++
++// probeFor says whether a reader on this storage reads by name between listings
++func probeFor(storage Storage) bool {
++	switch probeSetting {
++	case "0", "false", "off":
++		return false
++	case "":
++		if requiresWALCommit(storage) {
++			return false
++		}
++		s3, ok := storage.(*s3Storage)
++		if !ok || s3.s3Shared == nil {
++			return false
++		}
++		host := strings.ToLower(s3.base.Hostname())
++		return host == "vkcloud-storage.ru" || strings.HasSuffix(host, ".vkcloud-storage.ru")
++	default:
++		// segments of a storage with commit objects are checked by fetch only
++		return !requiresWALCommit(storage)
++	}
++}
++
++func (r *walReader) probing() bool {
++	if !r.probeOn || time.Since(r.listedAt) >= probeListEvery {
++		r.listedAt = time.Now()
++		return false
++	}
++	return true
++}
++
++// probe reads the next segment by name and, once it is there, the ones after
++// it in parallel, as a listing would have found them. A failed read is not a
++// failed stream: the next poll lists, and the listing decides
++func (r *walReader) probe() (advanced, eof bool, err error) {
++	for {
++		n := 1
++		if advanced {
++			n = r.concurrency
++		}
++		chunks, found := r.readNext(n)
++		if found < 0 {
++			r.listedAt = time.Time{}
++			return advanced, false, nil
++		}
++		for _, chunk := range chunks[:found] {
++			select {
++			case r.ch <- chunk:
++			case <-r.ctx.Done():
++				return advanced, true, nil
++			}
++			r.queueDiscard(objectName(r.prefix, r.seq, segSuffix))
++			r.seq++
++			advanced = true
++		}
++		if found < n {
++			return advanced, false, nil
++		}
++	}
++}
++
++// readNext reads n segments from r.seq on and says how many of them in a row
++// are there, or -1 when a read failed for another reason than a missing object
++func (r *walReader) readNext(n int) ([][]byte, int) {
++	chunks := make([][]byte, n)
++	failures := make([]error, n)
++	var wg sync.WaitGroup
++	for i := range n {
++		wg.Add(1)
++		go func(i int) {
++			defer wg.Done()
++			chunks[i], failures[i] = r.storage.Get(r.ctx, objectName(r.prefix, r.seq+int64(i), segSuffix))
++		}(i)
++	}
++	wg.Wait()
++
++	for i := range n {
++		switch failures[i] {
++		case nil:
++			if len(chunks[i]) == 0 {
++				return chunks, i
++			}
++			if len(chunks[i]) > maxSegmentBytes {
++				if i == 0 {
++					return nil, -1
++				}
++				return chunks, i
++			}
++		case errNotFound:
++			return chunks, i
++		default:
++			if i == 0 {
++				return nil, -1
++			}
++			return chunks, i
++		}
++	}
++	return chunks, n
++}
+diff --git a/transport/internet/xdrive/wal_probe_test.go b/transport/internet/xdrive/wal_probe_test.go
+new file mode 100644
+index 0000000..ed97adb
+--- /dev/null
++++ b/transport/internet/xdrive/wal_probe_test.go
+@@ -0,0 +1,202 @@
++package xdrive
++
++import (
++	"bytes"
++	"context"
++	"io"
++	"net/url"
++	"sync/atomic"
++	"testing"
++	"time"
++)
++
++const (
++	testSegment       = 1024
++	probeTestPatience = 10 * time.Second
++)
++
++func probeParams() params {
++	return paramsFromConfig(&Config{
++		SegmentBytes:      testSegment,
++		FlushIntervalMs:   5,
++		PollIntervalMs:    5,
++		MaxPollIntervalMs: 20,
++		HoleTimeoutMs:     2000,
++	})
++}
++
++func pattern(n int) []byte {
++	data := make([]byte, n)
++	for i := range data {
++		data[i] = byte(i*7 + i/251)
++	}
++	return data
++}
++
++func readStream(t *testing.T, reader *walReader, n int) []byte {
++	t.Helper()
++	var got []byte
++	deadline := time.After(probeTestPatience)
++	for len(got) < n {
++		select {
++		case chunk, ok := <-reader.chunks():
++			if !ok {
++				t.Fatalf("stream ended after %d of %d bytes: %v", len(got), n, reader.Err())
++			}
++			got = append(got, chunk...)
++		case <-deadline:
++			t.Fatalf("read %d of %d bytes", len(got), n)
++		}
++	}
++	return got
++}
++
++type countingStorage struct {
++	Storage
++	lists atomic.Int64
++	gets  atomic.Int64
++}
++
++func (s *countingStorage) List(ctx context.Context, prefix string) ([]Entry, error) {
++	s.lists.Add(1)
++	return s.Storage.List(ctx, prefix)
++}
++
++func (s *countingStorage) Get(ctx context.Context, name string) ([]byte, error) {
++	s.gets.Add(1)
++	return s.Storage.Get(ctx, name)
++}
++
++func withProbe(t *testing.T, on bool, every time.Duration) {
++	t.Helper()
++	oldSetting, oldEvery := probeSetting, probeListEvery
++	probeSetting, probeListEvery = "0", every
++	if on {
++		probeSetting = "1"
++	}
++	t.Cleanup(func() { probeSetting, probeListEvery = oldSetting, oldEvery })
++}
++
++func newCountingStorage(t *testing.T) *countingStorage {
++	t.Helper()
++	local, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	return &countingStorage{Storage: local}
++}
++
++// Segments that come one by one arrive in order with reads by name, and the
++// reader lists only at its start
++func TestProbeReadsByName(t *testing.T) {
++	withProbe(t, true, time.Hour)
++	storage := newCountingStorage(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	reader := newWALReader(ctx, storage, "probe", probeParams(), true)
++	data := pattern(10 * testSegment)
++	go func() {
++		for i := 0; i < 10; i++ {
++			time.Sleep(20 * time.Millisecond)
++			storage.Put(ctx, objectName("probe", int64(i), segSuffix), data[i*testSegment:(i+1)*testSegment])
++		}
++	}()
++
++	if got := readStream(t, reader, len(data)); !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++	if n := storage.lists.Load(); n > 1 {
++		t.Fatalf("the reader listed %d times, want only the first poll", n)
++	}
++	if storage.gets.Load() < 10 {
++		t.Fatalf("only %d reads for 10 segments", storage.gets.Load())
++	}
++}
++
++// The end marker is seen by the periodic listing, after the segments before it
++func TestProbeSeesEnd(t *testing.T) {
++	withProbe(t, true, 100*time.Millisecond)
++	storage := newCountingStorage(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	data := pattern(2 * testSegment)
++	reader := newWALReader(ctx, storage, "end", probeParams(), true)
++	time.Sleep(50 * time.Millisecond)
++	storage.Put(ctx, objectName("end", 0, segSuffix), data[:testSegment])
++	storage.Put(ctx, objectName("end", 1, segSuffix), data[testSegment:])
++	storage.Put(ctx, objectName("end", 2, endSuffix), nil)
++
++	if got := readStream(t, reader, len(data)); !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++	select {
++	case _, ok := <-reader.chunks():
++		if ok {
++			t.Fatal("data after the end")
++		}
++	case <-time.After(5 * time.Second):
++		t.Fatal("the reader missed the end marker")
++	}
++	if err := reader.Err(); err != io.EOF {
++		t.Fatalf("Err returned %v, want EOF", err)
++	}
++}
++
++// XRAY_XDRIVE_PROBE_GET=0 keeps a listing on every poll
++func TestProbeOff(t *testing.T) {
++	withProbe(t, false, time.Hour)
++	storage := newCountingStorage(t)
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	reader := newWALReader(ctx, storage, "off", probeParams(), true)
++	data := pattern(4 * testSegment)
++	go func() {
++		for i := 0; i < 4; i++ {
++			time.Sleep(20 * time.Millisecond)
++			storage.Put(ctx, objectName("off", int64(i), segSuffix), data[i*testSegment:(i+1)*testSegment])
++		}
++	}()
++	if got := readStream(t, reader, len(data)); !bytes.Equal(got, data) {
++		t.Fatal("the data arrived changed or out of order")
++	}
++	if n := storage.lists.Load(); n < 3 {
++		t.Fatalf("the reader listed %d times with probing off", n)
++	}
++}
++
++// Probing by name is on by default for VK Object Storage only, never for a
++// storage whose segments need commit objects
++func TestProbeDefault(t *testing.T) {
++	old := probeSetting
++	t.Cleanup(func() { probeSetting = old })
++	s3At := func(host string) Storage {
++		return &s3Storage{s3Shared: &s3Shared{base: url.URL{Scheme: "https", Host: host}}}
++	}
++	local, err := newLocalStorage(t.TempDir())
++	if err != nil {
++		t.Fatalf("newLocalStorage: %v", err)
++	}
++	cases := []struct {
++		setting string
++		storage Storage
++		want    bool
++	}{
++		{"", s3At("hb.ru-msk.vkcloud-storage.ru"), true},
++		{"", s3At("my-bucket.hb.ru-msk.vkcloud-storage.ru:443"), true},
++		{"", s3At("storage.yandexcloud.net"), false},
++		{"", s3At("evilvkcloud-storage.ru"), false},
++		{"", local, false},
++		{"1", local, true},
++		{"1", &templateStorage{}, false},
++		{"0", s3At("hb.ru-msk.vkcloud-storage.ru"), false},
++	}
++	for _, c := range cases {
++		probeSetting = c.setting
++		if got := probeFor(c.storage); got != c.want {
++			t.Errorf("setting %q, %T: probe %v, want %v", c.setting, c.storage, got, c.want)
++		}
++	}
++}
