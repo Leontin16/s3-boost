@@ -2,13 +2,14 @@
 # Установка s3-boost: свой обход через XDRIVE и бакет S3 (Linux, systemd, amd64 или arm64).
 #
 #   bash install.sh                 установить или обновить; при первой установке спросит адрес
-#                                   бакета и ключи, затем выдаст ссылку подписки и QR-код
-#   bash install.sh --reconfigure   спросить бакет заново (ключи сервера и пользователи сохраняются)
-#   bash install.sh --uninstall     удалить службу и файлы (настройки и пользователи остаются)
+#                                   бакета и ключи, затем выдаст ссылку подписки и QR-код,
+#                                   одну на все устройства
+#   bash install.sh --reconfigure   спросить бакет заново (ключи сервера и ссылка сохраняются)
+#   bash install.sh --uninstall     удалить службу и файлы (настройки и ссылка остаются)
 #
 # Вместо вопросов можно передать переменные окружения: S3_URL (адрес бакета), S3_ACCESS_KEY,
 # S3_SECRET_KEY; при необходимости S3_ENDPOINT, S3_BUCKET, S3_REGION, S3_PATH_STYLE,
-# XDRIVE_FOLDER (по умолчанию имя сервера) и FIRST_USER (по умолчанию случайный идентификатор)
+# XDRIVE_FOLDER (по умолчанию имя сервера) и FIRST_USER (имя ссылки, по умолчанию случайное)
 # Сборка берётся из релиза репозитория (для приватного нужен GITHUB_TOKEN)
 # или из файла: S3BOOST_BINARY=/путь/xray-v26.11.9-s3boost-linux-amd64
 set -euo pipefail
@@ -343,7 +344,7 @@ uninstall() {
 	rm -rf "$PREFIX"
 	systemctl daemon-reload
 	ok "s3-boost удалён"
-	say "Настройки, ключи и пользователи остались в $CONF_DIR."
+	say "Настройки, ключи и ссылка остались в $CONF_DIR."
 	say "Удалить и их: rm -rf $CONF_DIR"
 }
 
@@ -353,7 +354,7 @@ usage() {
   install.sh                 установить или обновить; при первой установке спросит адрес
                              бакета и ключи, затем выдаст ссылку и QR-код
   install.sh --reconfigure   ввести адрес бакета и ключи заново
-  install.sh --uninstall     удалить службу (настройки и пользователи остаются в /etc/s3-boost)
+  install.sh --uninstall     удалить службу (настройки и ссылка остаются в /etc/s3-boost)
 EOF
 }
 
@@ -395,7 +396,11 @@ main() {
 	elif [ "$fresh" = 1 ]; then
 		# карточка подписки последней, чтобы QR-код остался на экране
 		"$BIN" help
-		"$BIN" user add ${FIRST_USER:+"$FIRST_USER"}
+		if [ -n "${FIRST_USER:-}" ]; then
+			"$BIN" user add "$FIRST_USER"
+		else
+			"$BIN" link
+		fi
 	else
 		"$BIN" help
 	fi

@@ -2,18 +2,21 @@
 # s3-boost: свой обход через XDRIVE и бакет S3 на одном сервере.
 #
 # Сервер запускает Xray со сборкой s3-boost: вход XDRIVE опрашивает бакет, а всё,
-# что пришло через него, уходит в интернет. У каждого пользователя свой uuid.
-# Пользователи добавляются и удаляются на лету, остальным соединения не рвутся.
+# что пришло через него, уходит в интернет. Ссылка подписки одна на все устройства.
 #
-#   s3-boost user add [ИМЯ]  добавить пользователя, выдать подписку и конфиг
-#                            (без имени: случайный идентификатор)
-#   s3-boost user del ИМЯ    удалить пользователя (--now: отключить сразу, перезапустив сервер)
-#   s3-boost user list       пользователи и их трафик
-#   s3-boost user show ИМЯ   снова показать подписку, QR и конфиг
-#   s3-boost user refresh    пересобрать конфиги и подписки всех пользователей
+#   s3-boost link            ссылка подписки и QR-код
+#   s3-boost link --new      новая ссылка вместо старой, старая отключается
 #   s3-boost status          состояние сервера
 #   s3-boost check           проверить бакет: запись, чтение, удаление
 #   s3-boost run             запуск сервера (его вызывает systemd)
+#
+# Отдельные ссылки со своим uuid, если всё же нужны (в подсказке их нет).
+# Добавляются и удаляются на лету, остальным соединения не рвутся:
+#   s3-boost user add [ИМЯ]  ещё одна ссылка со своим ключом (без имени: случайный идентификатор)
+#   s3-boost user del ИМЯ    удалить её (--now: отключить сразу, перезапустив сервер)
+#   s3-boost user list       все ссылки и их трафик
+#   s3-boost user show ИМЯ   снова показать ссылку, QR и конфиг
+#   s3-boost user refresh    пересобрать конфиги и подписки (это делает install.sh при обновлении)
 set -uo pipefail
 
 CONF=${S3BOOST_CONF:-/etc/s3-boost/s3-boost.env}
@@ -713,14 +716,14 @@ show_user() {
 	local name=$1 url=${2:-} qr=0
 	command -v qrencode >/dev/null && qr=1
 	echo
-	title "Подписка: $name"
+	title "Подписка"
 	echo
 	if [ -n "$url" ]; then
 		if [ "$qr" = 1 ]; then
 			qrencode -t ansiutf8 -m 1 "$url" | sed 's/^/  /'
 			echo
 		fi
-		say "Ссылка:"
+		say "Ссылка, одна для всех устройств:"
 		say "$url"
 		echo
 		say "Как подключить:"
@@ -733,7 +736,7 @@ show_user() {
 		say "  3. Включите VPN и подождите 10–20 секунд."
 		if [ "$qr" = 0 ]; then
 			echo
-			say "QR-кода нет: apt-get install -y qrencode, затем s3-boost user show $name"
+			say "QR-кода нет: apt-get install -y qrencode, затем снова s3-boost link"
 		fi
 		echo
 		say "Файл конфига: $CLIENTS/$name.json"
@@ -754,8 +757,9 @@ random_name() {
 	done
 }
 
-cmd_user_add() {
-	local name=${1:-} uuid token tmp out url=""
+# new_user [ИМЯ]: завести пользователя и положить его подписку; NEW_NAME, NEW_URL — результат
+new_user() {
+	local name=${1:-} uuid token tmp out
 	[ -n "$name" ] || name=$(random_name)
 	valid_name "$name"
 	[ -z "$(user_line "$name")" ] || die "пользователь $name уже есть"
@@ -776,29 +780,40 @@ cmd_user_add() {
 		case "$out" in
 			*"Added 1 user"*) ;;
 			*)
-				warn "Не удалось добавить пользователя на лету: $out"
-				say "  Он заработает после перезапуска: systemctl restart s3-boost"
+				warn "Не удалось подключить ссылку на лету: $out"
+				say "  Она заработает после перезапуска: systemctl restart s3-boost"
 				;;
 		esac
 		rm -f "$tmp"
 	else
-		warn "Сервер не запущен: пользователь заработает после запуска"
+		warn "Сервер не запущен: ссылка заработает, когда он запустится"
 	fi
-	url=$(publish_sub "$name" "$token") || url=""
-	show_user "$name" "$url"
+	NEW_NAME=$name
+	NEW_URL=$(publish_sub "$name" "$token") || NEW_URL=""
 }
 
-cmd_user_del() {
-	local name=$1 now=${2:-} line out
+cmd_user_add() {
+	new_user "${1:-}"
+	show_user "$NEW_NAME" "$NEW_URL"
+}
+
+# drop_user ИМЯ: закрыть пользователю новые подключения и удалить его подписку
+drop_user() {
+	local name=$1 line out
 	line=$(user_line "$name")
 	[ -n "$line" ] || die "нет пользователя $name"
 	awk -F'\t' -v n="$name" '$1 != n' "$USERS" >"$USERS.tmp" && mv "$USERS.tmp" "$USERS"
 	if running && ! { out=$(api rmu -tag="$TAG" "$name") && [[ $out == *"Removed 1 user"* ]]; }; then
-		warn "Не удалось удалить на лету: $out"
+		warn "Не удалось отключить $name на лету: $out"
 		say "  Доступ закроется после перезапуска: systemctl restart s3-boost"
 	fi
 	unpublish_sub "$(printf '%s' "$line" | cut -f3)"
 	rm -f "$CLIENTS/$name.json"
+}
+
+cmd_user_del() {
+	local name=$1 now=${2:-}
+	drop_user "$name"
 	ok "Пользователь $name удалён, его подписка тоже"
 	if [ "$now" = --now ]; then
 		systemctl restart s3-boost
@@ -808,6 +823,40 @@ cmd_user_del() {
 		say "пока клиент не переподключится. Отключить сразу (перезапуск сервера):"
 		say "  s3-boost user del $name --now"
 	fi
+}
+
+# одна ссылка на всех. Без аргументов показывает её (нет — создаёт),
+# --new выдаёт новую, а старую отключает: если ссылка попала не туда
+cmd_link() {
+	local first old n
+	case "${1:-}" in
+		'')
+			first=$(awk -F'\t' 'NF >= 2 { print $1; exit }' "$USERS")
+			if [ -n "$first" ]; then
+				cmd_user_show "$first"
+			else
+				new_user ""
+				show_user "$NEW_NAME" "$NEW_URL"
+			fi
+			;;
+		--new)
+			old=$(awk -F'\t' 'NF >= 2 { print $1 }' "$USERS")
+			new_user ""
+			for n in $old; do drop_user "$n"; done
+			if [ -n "$old" ]; then
+				if running; then
+					# у старой ссылки могут оставаться открытые соединения: рвём их сразу
+					systemctl restart s3-boost
+					ok "Старая ссылка отключена: сервер перезапущен, по ней больше не подключиться"
+				else
+					ok "Старая ссылка удалена"
+				fi
+			fi
+			show_user "$NEW_NAME" "$NEW_URL"
+			[ -z "$old" ] || say "Отправьте новую ссылку всем, кто подключается; старую в Happ удалите."
+			;;
+		*) die "s3-boost link или s3-boost link --new" ;;
+	esac
 }
 
 cmd_user_list() {
@@ -851,24 +900,23 @@ cmd_user_refresh() {
 		names+="${names:+, }$name"
 		n=$((n + 1))
 	done 3<"$USERS"
-	if [ "$n" -le 5 ]; then
-		ok "Подписки обновлены: $names"
+	if [ "$n" = 1 ]; then
+		ok "Подписка обновлена, ссылка прежняя: в Happ достаточно обновить подписку"
+	elif [ "$n" -le 5 ]; then
+		ok "Подписки обновлены ($names), ссылки прежние: в Happ достаточно обновить подписку"
 	else
-		ok "Подписки обновлены: $n пользователей"
+		ok "Подписки обновлены ($n), ссылки прежние: в Happ достаточно обновить подписку"
 	fi
 	[ -z "$failed" ] || warn "Не удалось положить в бакет подписки:$failed"
-	say "Ссылки прежние: в Happ достаточно обновить подписку."
 }
 
 cmd_help() {
 	echo
 	title "s3-boost: команды"
-	say "s3-boost user add [ИМЯ]   новый пользователь: ссылка и QR-код"
-	say "s3-boost user show ИМЯ    снова показать ссылку и QR-код"
-	say "s3-boost user list        пользователи и их трафик"
-	say "s3-boost user del ИМЯ     удалить пользователя"
-	say "s3-boost status           состояние сервера"
-	say "s3-boost check            проверить бакет"
+	say "s3-boost link         ссылка и QR-код для подключения"
+	say "s3-boost link --new   новая ссылка, если старая попала не туда"
+	say "s3-boost status       состояние сервера"
+	say "s3-boost check        проверить бакет"
 	rule
 }
 
@@ -903,7 +951,7 @@ cmd_status() {
 	echo
 	title "s3-boost: состояние"
 	say "$(pad "Сервер" 15)$state"
-	say "$(pad "Пользователи" 15)$(user_count)"
+	[ "$(user_count)" -le 1 ] || say "$(pad "Ссылок" 15)$(user_count)"
 	if [ "$XDRIVE_SERVICE" = s3 ]; then
 		say "$(pad "Бакет" 15)$S3_BUCKET на $(endpoint_host)"
 	fi
@@ -959,6 +1007,7 @@ case "${1:-}" in
 			*) die "s3-boost user add|del|list|show|refresh" ;;
 		esac
 		;;
+	link) load_conf; cmd_link "${2:-}" ;;
 	status) load_conf; cmd_status ;;
 	check) load_conf; cmd_check ;;
 	'' | help | -h | --help) cmd_help ;;
