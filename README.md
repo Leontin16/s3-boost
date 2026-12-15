@@ -1,6 +1,6 @@
 # s3-boost
 
-Обход белых списков через бакет S3
+Обход белых списков через бакет S3 в VK Cloud Object Storage
 
 ```mermaid
 flowchart LR
@@ -18,7 +18,7 @@ flowchart LR
 ## Что нужно
 
 - **Сервер за рубежом:** любой VPS на Linux (amd64 или arm64) с systemd, хватит 1 ядра и 1 ГБ памяти. Входящие порты не нужны: сервер сам опрашивает бакет.
-- **Бакет S3** в облачном хранилище из белых списков и ключ к нему: Access key и Secret key.
+- **Бакет в VK Cloud Object Storage** и ключ к нему: Access key и Secret key.
 - **Happ** с ядром Xray v26.10.31 или новее. Со старым ядром подписка добавится, но трафик не пойдёт: в логе Happ будет `unknown transport protocol: xdrive`.
 
 ## Установка
@@ -30,7 +30,7 @@ bash <(curl -fsSL https://github.com/MarselNet86/s3-boost/releases/latest/downlo
 ```
 
 Скрипт спросит:
-1. **адрес бакета** — скопируйте его из консоли хранилища, например `https://my-bucket.s3.example.com`;
+1. **адрес бакета** — скопируйте его из консоли VK Cloud, например `https://my-bucket.hb.ru-msk.vkcloud-storage.ru`;
 2. **Access key**;
 3. **Secret key**.
 
@@ -78,4 +78,3 @@ s3-boost check     # доступен ли бакет
 
 - [docs/settings.md](docs/settings.md) — команды, настройки, замеры, безопасность
 - [docs/how-it-works.md](docs/how-it-works.md) — как устроены XDRIVE и сборка
-- [docs/s3-providers.md](docs/s3-providers.md) — какое хранилище S3 выбрать
