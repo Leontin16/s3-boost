@@ -17,7 +17,7 @@ flowchart LR
 
 ## Что нужно
 
-- **Сервер за рубежом:** любой VPS на Linux, хватит 1 ядра и 1 ГБ памяти.
+- **Сервер за рубежом:** любой VPS на Linux (amd64 или arm64) с systemd, хватит 1 ядра и 1 ГБ памяти. Входящие порты не нужны: сервер сам опрашивает бакет.
 - **Бакет S3** в облачном хранилище из белых списков и ключ к нему: Access key и Secret key.
 - **Happ** с ядром Xray v26.10.31 или новее. Со старым ядром подписка добавится, но трафик не пойдёт: в логе Happ будет `unknown transport protocol: xdrive`.
 
@@ -74,4 +74,8 @@ s3-boost check     # доступен ли бакет
 
 Ввести адрес и ключи заново — та же команда установки с `--reconfigure` в конце.
 
-Настройки, замеры и как всё устроено: [install/INSTALL.md](install/INSTALL.md), [docs/how-it-works.md](docs/how-it-works.md).
+## Подробнее
+
+- [docs/settings.md](docs/settings.md) — команды, настройки, замеры, безопасность
+- [docs/how-it-works.md](docs/how-it-works.md) — как устроены XDRIVE и сборка
+- [docs/s3-providers.md](docs/s3-providers.md) — какое хранилище S3 выбрать
