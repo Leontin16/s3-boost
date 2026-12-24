@@ -1,0 +1,108 @@
+diff --git a/transport/internet/xdrive/wal.go b/transport/internet/xdrive/wal.go
+--- a/transport/internet/xdrive/wal.go
++++ b/transport/internet/xdrive/wal.go
+@@ -166,7 +166,9 @@ func (w *walWriter) readyToFlush() bool {
+ 	grew := len(w.buf) > w.lastSize
+ 	w.lastSize = len(w.buf)
+ 
+-	if grew && w.held < maxCoalescedTicks {
++	// Small interactive writes should not wait through the full coalescing
++	// window. Keep the original batching policy for larger bulk transfers.
++	if grew && w.held < lowLatencyCoalescingLimit(len(w.buf)) {
+ 		w.held++
+ 		return false
+ 	}
+@@ -321,7 +322,13 @@ func newWALReader(ctx context.Context, storage Storage, prefix string, p params, discard bool) *walReader {
+ 			defer r.work.Done()
+ 			r.discardLoop()
+ 		}()
+ 	}
++	// The first segment name is already known (seq=0). On S3, probing it
++	// directly avoids paying for a slow initial LIST before the stream starts.
++	// Periodic LISTs remain enabled to discover .end/.err markers and holes.
++	if r.probeOn && probeFirstEnabled() {
++		r.listedAt = time.Now()
++	}
+ 	go r.run()
+ 	return r
+ }
+diff --git a/transport/internet/xdrive/wal_latency.go b/transport/internet/xdrive/wal_latency.go
+new file mode 100644
+--- /dev/null
++++ b/transport/internet/xdrive/wal_latency.go
+@@ -0,0 +1,42 @@
++package xdrive
++
++import (
++	"os"
++	"strings"
++)
++
++var (
++	probeFirstSetting = strings.TrimSpace(os.Getenv("XRAY_XDRIVE_PROBE_FIRST"))
++	lowLatencyBufferBytes = probeEnvInt("XRAY_XDRIVE_LOW_LATENCY_BYTES", 64*1024)
++	lowLatencyCoalesceTicks = probeEnvInt("XRAY_XDRIVE_LOW_LATENCY_TICKS", 1)
++)
++
++// probeFirstEnabled enables GET-by-name before the first periodic LIST.
++// It is safe only for stores for which probeFor() has enabled GET probing.
++func probeFirstEnabled() bool {
++	switch strings.ToLower(probeFirstSetting) {
++	case "0", "false", "off":
++		return false
++	default:
++		return true
++	}
++}
++
++// lowLatencyCoalescingLimit returns a smaller batching delay for small writes.
++// A zero tick limit flushes on the first flush-loop tick.
++func lowLatencyCoalescingLimit(bufferBytes int) int {
++	return lowLatencyCoalescingLimitFor(bufferBytes, lowLatencyBufferBytes, lowLatencyCoalesceTicks)
++}
++
++func lowLatencyCoalescingLimitFor(bufferBytes, threshold, ticks int) int {
++	if threshold <= 0 || bufferBytes > threshold {
++		return maxCoalescedTicks
++	}
++	if ticks < 0 {
++		return 0
++	}
++	if ticks > maxCoalescedTicks {
++		return maxCoalescedTicks
++	}
++	return ticks
++}
+diff --git a/transport/internet/xdrive/wal_latency_test.go b/transport/internet/xdrive/wal_latency_test.go
+new file mode 100644
+--- /dev/null
++++ b/transport/internet/xdrive/wal_latency_test.go
+@@ -0,0 +1,28 @@
++package xdrive
++
++import "testing"
++
++func TestLowLatencyCoalescingLimit(t *testing.T) {
++	tests := []struct {
++		name        string
++		bufferBytes int
++		threshold   int
++		ticks       int
++		want        int
++	}{
++		{name: "small write uses low latency ticks", bufferBytes: 8 * 1024, threshold: 64 * 1024, ticks: 1, want: 1},
++		{name: "large write keeps default batching", bufferBytes: 128 * 1024, threshold: 64 * 1024, ticks: 1, want: maxCoalescedTicks},
++		{name: "zero threshold disables low latency mode", bufferBytes: 8 * 1024, threshold: 0, ticks: 1, want: maxCoalescedTicks},
++		{name: "zero ticks disables coalescing", bufferBytes: 8 * 1024, threshold: 64 * 1024, ticks: 0, want: 0},
++		{name: "negative ticks clamp to zero", bufferBytes: 8 * 1024, threshold: 64 * 1024, ticks: -1, want: 0},
++		{name: "excessive ticks clamp to default", bufferBytes: 8 * 1024, threshold: 64 * 1024, ticks: maxCoalescedTicks + 5, want: maxCoalescedTicks},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			got := lowLatencyCoalescingLimitFor(tt.bufferBytes, tt.threshold, tt.ticks)
++			if got != tt.want {
++				t.Fatalf("lowLatencyCoalescingLimitFor() = %d, want %d", got, tt.want)
++			}
++		})
++	}
++}

@@ -29,6 +29,9 @@ rm -rf "$SRC"; git -C "$WORK/Xray-core" worktree prune
 git -C "$WORK/Xray-core" worktree add -q -f --detach "$SRC" "$REF"
 COMMIT=$(git -C "$SRC" rev-parse --short=7 HEAD)
 git -C "$SRC" apply "$PATCH"
+if [ "$VERSION" = main ]; then
+  git -C "$SRC" apply "$REPO/patches/xdrive-latency-main.patch"
+fi
 sha() { sha256sum "$@" 2>/dev/null || shasum -a 256 "$@"; }
 PATCH_ID=$(sha "$PATCH" | cut -c1-8)
 BUILD="${VERSION#v}-${COMMIT}-s3boost-${PATCH_ID}"
