@@ -33,7 +33,12 @@ if [ "$VERSION" = main ]; then
   git -C "$SRC" apply "$REPO/patches/xdrive-latency-main.patch"
 fi
 sha() { sha256sum "$@" 2>/dev/null || shasum -a 256 "$@"; }
-PATCH_ID=$(sha "$PATCH" | cut -c1-8)
+PATCH_ID=$(sha "$PATCH" | awk '{print $1}')
+
+if [ "$VERSION" = main ]; then
+    LATENCY_PATCH_ID=$(sha "$REPO/patches/xdrive-latency-main.patch" | awk '{print $1}')
+    PATCH_ID="${PATCH_ID}-${LATENCY_PATCH_ID}"
+fi
 BUILD="${VERSION#v}-${COMMIT}-s3boost-${PATCH_ID}"
 
 run() {
