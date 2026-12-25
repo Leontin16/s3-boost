@@ -1,0 +1,6 @@
+== tests (main, ea4ba94)
+ok  	github.com/xtls/xray-core/transport/internet/xdrive	1.439s
+== build xray-main-s3boost-linux-amd64
+== build xray-main-s3boost-linux-arm64
+c518a5af02065421ffc3f847aa864424d100fb9fc624bc5752a7dce648fa5d9f  xray-main-s3boost-linux-amd64
+af6eee6487736ee3234336f316a3dbbbd3731c6816980812bf576144e9f25840  xray-main-s3boost-linux-arm64
